@@ -58,6 +58,11 @@ ApplicationWindow {
             }
         }
     }
+    readonly property var updater: backend.updater
+    Connections {
+        target: win.updater
+        function onAvailable() { updateSheet.open() }
+    }
     function chooseFolder() {
         if (backend.ios) backend.chooseIOSFolder()
         else folderPicker.open()
@@ -87,8 +92,8 @@ ApplicationWindow {
                 Image { source: "logo.svg"; sourceSize.width: 96; sourceSize.height: 96; Layout.preferredWidth: 36; Layout.preferredHeight: 36 }
                 Row {
                     spacing: 6
-                    Txt { text: "LeakedZone"; font.bold: true; font.pixelSize: win.compact ? 18 : 21; font.letterSpacing: -0.5 }
-                    Txt { text: "Downloader"; color: win.dim; font.pixelSize: win.compact ? 18 : 21; font.letterSpacing: -0.5 }
+                    Txt { text: "LeakedZone"; font.bold: true; font.pixelSize: win.width < 360 ? 16 : win.compact ? 18 : 21; font.letterSpacing: -0.5 }
+                    Txt { text: "Downloader"; color: win.dim; font.pixelSize: win.width < 360 ? 16 : win.compact ? 18 : 21; font.letterSpacing: -0.5 }
                 }
                 Item { Layout.fillWidth: true }
                 ActionButton {
@@ -163,7 +168,7 @@ ApplicationWindow {
                             visible: !win.history && backend.queue.length>0
                             primary: !backend.running
                             text: win.compact ? (backend.running ? "Pause" : "Start") : backend.running ? "Pause queue" : "Start queue"
-                            hint: backend.running ? "Pause after current download" : "Start queue"
+                            hint: backend.running ? "Pause after active downloads finish" : "Start queue"
                             glyph: win.tiny ? "" : backend.running ? "pause" : "start"
                             objectName: "run"
                             Layout.preferredHeight: 38
@@ -207,11 +212,13 @@ ApplicationWindow {
                             ScrollBar.vertical: ScrollBar {}
                             delegate: Item {
                                 required property var modelData
-                                width: ListView.view.width; height: win.compact ? 84 : 88
-                                property bool current: backend.active===modelData.url && !win.history
+                                width: ListView.view.width
+                                height: current ? (win.compact ? 98 : 112) : win.compact ? 84 : 88
+                                readonly property var transfer: win.history ? null : backend.transfers[modelData.url]
+                                readonly property bool current: !!transfer
                                 RowLayout {
                                     anchors.fill: parent; anchors.margins: win.compact ? 10 : 18; spacing: 12
-                                    TypeIcon { kind: modelData.kind }
+                                    TypeIcon { kind: modelData.kind; visible: !win.tiny || !current }
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 5
                                         RowLayout {
@@ -230,23 +237,29 @@ ApplicationWindow {
                                         Txt {
                                             Layout.fillWidth: true; font.pixelSize: 12
                                             color: current ? win.accent : modelData.error ? "#ffad9d" : win.dim
-                                            text: win.history ? modelData.detail : current ? backend.progress : modelData.error || "Waiting"
+                                            text: win.history ? modelData.detail : current ? transfer.label : modelData.error || "Waiting"
                                             fontSizeMode: current ? Text.HorizontalFit : Text.FixedSize
                                             minimumPixelSize: 10
                                             wrapMode: current ? Text.NoWrap : Text.WordWrap
                                             maximumLineCount: current ? 1 : 2
+                                        }
+                                        Txt {
+                                            objectName: "downloadStats"
+                                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                                            visible: !!text; color: win.dim; font.pixelSize: 13
+                                            text: transfer?.stats || ""
                                         }
                                         ProgressBar {
                                             id: bar
                                             objectName: "downloadProgress"
                                             Layout.fillWidth: true; Layout.minimumWidth: 0
                                             visible: current
-                                            indeterminate: !current || backend.segmentsTotal === 0
-                                            to: indeterminate ? 1 : backend.segmentsTotal
-                                            value: indeterminate ? 0 : backend.segmentsDone
+                                            indeterminate: !current || transfer.total === 0
+                                            to: indeterminate ? 1 : transfer.total
+                                            value: indeterminate ? 0 : transfer.done
                                             palette.dark: win.accent
                                             palette.midlight: "#404150"
-                                            Accessible.name: backend.progress
+                                            Accessible.name: current ? transfer.label + " " + transfer.stats : ""
                                         }
                                     }
                                     ActionButton {
@@ -269,6 +282,7 @@ ApplicationWindow {
                                     }
                                     ActionButton {
                                         visible: !win.history; quiet: true; glyph: "close"
+                                        Layout.preferredHeight: 48; Layout.preferredWidth: 48
                                         hint: current ? "Cancel" : "Remove"; ink: win.dim
                                         onClicked: backend.remove(modelData.url)
                                     }
@@ -314,38 +328,134 @@ ApplicationWindow {
     }
     Sheet {
         id: settings
+        height: Math.min(win.height - 24, settingsBody.implicitHeight + 156)
+        onOpened: settingsScroll.contentY = 0
         contentItem: ColumnLayout {
-            spacing: 14
+            spacing: 12
             RowLayout {
                 Txt { text: "Settings"; font.pixelSize: 22; font.bold: true; Layout.fillWidth: true }
                 ActionButton { glyph: "close"; hint: "Close"; quiet: true; onClicked: settings.close() }
             }
-            Txt { text: "Save files to"; font.bold: true }
-            RowLayout {
-                Txt {
-                    Layout.fillWidth: true; color: win.dim; wrapMode: Text.WrapAnywhere
-                    text: backend.folder; maximumLineCount: 3
+            Flickable {
+                id: settingsScroll
+                Layout.fillWidth: true; Layout.fillHeight: true
+                clip: true; contentHeight: settingsBody.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                ColumnLayout {
+                    id: settingsBody
+                    width: settingsScroll.width - 8
+                    spacing: 10
+                    Txt { text: "Concurrent downloads"; font.bold: true }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        Repeater {
+                            model: backend.maxConcurrency
+                            ActionButton {
+                                required property int index
+                                objectName: "concurrency" + (index + 1)
+                                Layout.fillWidth: true; Layout.preferredHeight: 48
+                                text: String(index + 1)
+                                primary: backend.concurrency === index + 1
+                                Accessible.role: Accessible.RadioButton
+                                Accessible.checked: primary
+                                Accessible.name: text + (index === 0 ? " download" : " downloads") + " at a time"
+                                onClicked: backend.setConcurrency(index + 1)
+                            }
+                        }
+                    }
+                    Txt {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: win.dim
+                        text: "Lowering the limit lets active downloads finish."
+                    }
+                    Line {}
+                    Txt { text: "Save files to"; font.bold: true }
+                    RowLayout {
+                        Txt {
+                            Layout.fillWidth: true; color: win.dim; wrapMode: Text.WrapAnywhere
+                            text: backend.folder; maximumLineCount: 3
+                        }
+                        ActionButton { objectName: "changeFolder"; text: "Change"; onClicked: win.chooseFolder() }
+                    }
+                    RowLayout {
+                        visible: backend.customFolder || !backend.mobile
+                        ActionButton { visible: !backend.mobile; text: "Open folder"; quiet: true; onClicked: backend.openFile("") }
+                        ActionButton { visible: backend.customFolder; text: "Use default"; quiet: true; onClicked: backend.resetFolder() }
+                    }
+                    Line {}
+                    Txt { text: "Videos and shorts"; font.bold:true }
+                    RowLayout {
+                        ActionButton { Layout.fillWidth: true; text: "MP4"; enabled: backend.hasFFmpeg; primary: backend.mp4; onClicked: backend.setMp4(true) }
+                        ActionButton { Layout.fillWidth: true; text: "MPEG-TS"; primary: !backend.mp4; onClicked: backend.setMp4(false) }
+                    }
+                    Txt {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: win.dim
+                        text: !backend.hasFFmpeg ? "Install FFmpeg and restart to enable tagged MP4 output." :
+                              backend.mp4 ? "FFmpeg adds the title, creator and post URL without re-encoding." : "Save the original transport stream without tags."
+                    }
+                    Txt { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: win.dim; text: "Photos keep their original format. Changes apply to the next download." }
                 }
-                ActionButton { objectName: "changeFolder"; text: "Change"; onClicked: win.chooseFolder() }
             }
             RowLayout {
-                visible: backend.customFolder || !backend.mobile
-                ActionButton { visible: !backend.mobile; text: "Open folder"; quiet: true; onClicked: backend.openFile("") }
-                ActionButton { visible: backend.customFolder; text: "Use default"; quiet: true; onClicked: backend.resetFolder() }
+                ActionButton {
+                    objectName: "updates"
+                    text: "Updates"; onClicked: { settings.close(); updateSheet.open() }
+                }
+                Item { Layout.fillWidth: true }
+                ActionButton { primary:true; text:"Done"; onClicked: settings.close() }
             }
-            Line {}
-            Txt { text: "Videos and shorts"; font.bold:true }
+        }
+    }
+    Sheet {
+        id: updateSheet
+        contentItem: ColumnLayout {
+            spacing: 12
             RowLayout {
-                ActionButton { Layout.fillWidth: true; text: "MP4"; enabled: backend.hasFFmpeg; primary: backend.mp4; onClicked: backend.setMp4(true) }
-                ActionButton { Layout.fillWidth: true; text: "MPEG-TS"; primary: !backend.mp4; onClicked: backend.setMp4(false) }
+                Txt { Layout.fillWidth:true; text:"App updates"; font.bold:true; font.pixelSize:20 }
+                ActionButton { glyph:"close"; quiet:true; hint:"Close"; onClicked:updateSheet.close() }
+            }
+            Txt { text:"Stable  ·  " + updater.current; color:win.dim }
+            CheckBox {
+                objectName:"automaticChecks"
+                text:"Check at startup"
+                checked:backend.autoUpdates
+                implicitHeight:48
+                onClicked:backend.setAutoUpdates(checked)
             }
             Txt {
-                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: win.dim
-                text: !backend.hasFFmpeg ? "Install FFmpeg and restart to enable tagged MP4 output." :
-                      backend.mp4 ? "FFmpeg adds the title, creator and post URL without re-encoding." : "Save the original transport stream without tags."
+                Layout.fillWidth:true; wrapMode:Text.WordWrap; color:win.dim
+                text:"Checks contact leakedzone.echteralsfake.me without sending your post links."
             }
-            Txt { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: win.dim; text: "Photos keep their original format. Changes apply to the next download." }
-            ActionButton { primary:true; text:"Done"; Layout.alignment: Qt.AlignRight; onClicked: settings.close() }
+            Txt {
+                Layout.fillWidth:true; wrapMode:Text.WordWrap; visible:!!text
+                text:updater.message; color:win.accent
+            }
+            Flickable {
+                id: releaseNotes
+                Layout.fillWidth: true; visible: !!updater.notes
+                Layout.preferredHeight: Math.min(contentHeight, Math.max(56, win.height - 410))
+                clip: true; contentHeight: notesText.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                Txt {
+                    id: notesText
+                    width: releaseNotes.width - 12
+                    text: updater.notes; wrapMode: Text.Wrap; color: win.dim
+                    elide: Text.ElideNone
+                    onTextChanged: releaseNotes.contentY = 0
+                }
+            }
+            ActionButton {
+                Layout.fillWidth:true; Layout.preferredHeight:48; primary:!updater.busy
+                objectName:"checkUpdates"
+                text:updater.busy ? "Cancel" : !updater.offered ? "Check for updates" :
+                     updater.manual ? "Open downloads" : "Install update"
+                onClicked: {
+                    if (updater.busy) updater.cancel()
+                    else if (updater.offered) updater.install()
+                    else updater.check()
+                }
+            }
         }
     }
     Sheet {

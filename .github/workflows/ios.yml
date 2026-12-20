@@ -1,6 +1,11 @@
 name: iOS device
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
@@ -8,6 +13,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
+      RELEASE_VERSION: ${{ inputs.release_version }}
       PORN_FETCH_SOURCE: ${{ github.workspace }}/build/reference
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
@@ -71,6 +77,7 @@ jobs:
           python build/ios/PySide6-to-iOS/scripts/patch-ios-deploy.py --python "$(command -v python)"
           python "$PORN_FETCH_SOURCE/scripts/patch_ios_deploy.py"
           python build/ios/PySide6-to-iOS/scripts/check-ios-wheels.py build/ios --target ios_arm64 --max-ios 15.0
+          python tools/stamp.py
           python tools/icons.py
           python tools/ios-project.py
       - name: Build and verify a re-signable IPA
@@ -85,11 +92,10 @@ jobs:
           python build/ios/PySide6-to-iOS/scripts/package-ipa.py \
             --app "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/LeakedZone.app" \
             --output build/LeakedZone.ipa --display-name 'LeakedZone Downloader' --share-documents
-      - uses: actions/upload-artifact@v7
+          mkdir -p build/release/files
+          cp build/LeakedZone.ipa build/release/files/LeakedZone-ios-arm64.ipa
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: LeakedZone-iOS-15-arm64
-          path: |
-            build/LeakedZone.ipa
-            build/LeakedZone.ipa.sha256
-            build/LeakedZone.json
+          name: stable-ios
+          path: build/release
           if-no-files-found: error

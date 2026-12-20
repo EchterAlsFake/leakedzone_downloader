@@ -1,0 +1,400 @@
+name: Build Stable
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: Stable version (major.minor.patch)
+        required: true
+        type: string
+      build_target:
+        type: choice
+        options: [all, desktop, android, ios]
+        default: all
+      publish:
+        description: Publish the complete build to the Stable website and updater
+        type: boolean
+        default: false
+      create_release:
+        description: Also mirror the published Stable packages to GitHub Releases
+        type: boolean
+        default: false
+      release_notes:
+        description: Plain text for the update dialog
+        type: string
+permissions:
+  contents: read
+env:
+  RELEASE_VERSION: ${{ inputs.release_version }}
+jobs:
+  release-metadata:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ inputs.release_version }}
+      timestamp: ${{ steps.stamp.outputs.timestamp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: stamp
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          TARGET: ${{ inputs.build_target }}
+          MIRROR: ${{ inputs.create_release }}
+        run: |
+          if [[ "$PUBLISH" == true && "$TARGET" != all ]]; then
+            echo "::error::Publication requires all targets"
+            exit 1
+          fi
+          if [[ "$MIRROR" == true && "$PUBLISH" != true ]]; then
+            echo "::error::Select publication to mirror a Stable release"
+            exit 1
+          fi
+          test -n "$RELEASE_VERSION"
+          python3 tools/stamp.py
+          echo "timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
+  validate:
+    needs: release-metadata
+    uses: ./.github/workflows/test.yml
+  desktop:
+    needs: [validate, release-metadata]
+    if: inputs.build_target == 'all' || inputs.build_target == 'desktop'
+    environment: signing
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux, arch: x64}
+          - {os: ubuntu-24.04-arm, platform: linux, arch: arm64}
+          - {os: windows-latest, platform: windows, arch: x64}
+          - {os: windows-11-arm, platform: windows, arch: arm64}
+          - {os: macos-15-intel, platform: macos, arch: x64}
+          - {os: macos-15, platform: macos, arch: arm64}
+    env:
+      PORN_FETCH: ${{ github.workspace }}/build/reference
+      RELEASE_TIMESTAMP: ${{ needs.release-metadata.outputs.timestamp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: EchterAlsFake/Porn_Fetch
+          ref: d7101347a16f34b7cbb3b9a6417f86d778bfccc3
+          path: build/reference
+          persist-credentials: false
+          sparse-checkout: |
+            packaging
+            scripts
+            .github/actions
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y 7zip libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3
+      - if: runner.os == 'macOS'
+        run: command -v 7z || command -v 7zz || brew install sevenzip
+      - name: Build and smoke-test the application
+        run: |
+          uv sync --locked --group bundle --python 3.13
+          uv run --no-sync python tools/stamp.py
+          uv run --no-sync python tools/desktop.py --stage
+      - if: matrix.arch == 'x64' || runner.os == 'macOS'
+        name: Install checksum-pinned Qt IFW
+        shell: bash
+        run: |
+          uv run --no-sync python build/reference/packaging/install_ifw.py --platform ${{ matrix.platform }} --dest build/ifw | tail -n 1 >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        uses: ./build/reference/.github/actions/setup-windows-signing
+      - if: runner.os == 'Windows'
+        name: Certum sign and verify application and maintenance tool
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          $sign = './build/reference/packaging/sign_windows.ps1'
+          (Get-Content -Raw $sign).Replace('Porn Fetch','LeakedZone Downloader').Replace('https://pornfetch.to','https://leakedzone.echteralsfake.me') | Set-Content $sign
+          & $sign -Paths dist/LeakedZone
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            $source = Join-Path (Split-Path (Get-Command binarycreator.exe).Source) 'installerbase.exe'
+            $target = Join-Path $env:RUNNER_TEMP 'installerbase.exe'
+            Copy-Item -LiteralPath $source -Destination $target
+            & $sign -Paths $target -Force
+          }
+      - if: runner.os == 'macOS'
+        name: Create temporary Developer ID keychain
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          sed -i '' 's/Porn Fetch/LeakedZone/g' build/reference/packaging/sign_macos.py
+          uv run --no-sync python build/reference/packaging/sign_macos.py setup
+      - if: runner.os == 'macOS'
+        name: Sign, notarize and staple the application
+        run: |
+          uv run --no-sync python build/reference/packaging/sign_macos.py sign dist/LeakedZone.app --runtime python
+          uv run --no-sync python build/reference/packaging/sign_macos.py notarize dist/LeakedZone.app
+      - name: Package archives, installers and offline update repositories
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --no-sync python -m tools.installer ${{ matrix.platform }}-${{ matrix.arch }}
+      - if: runner.os == 'Windows' && matrix.arch == 'x64'
+        name: Certum sign and verify the installer
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          $installer = 'build/release/files/LeakedZone-windows-x64-Setup.exe'
+          ./build/reference/packaging/sign_windows.ps1 -Paths $installer -Force
+          Remove-Item -LiteralPath "$installer.sha256"
+      - if: always() && runner.os == 'macOS'
+        run: python3 build/reference/packaging/sign_macos.py cleanup
+      - if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $session = Join-Path $env:RUNNER_TEMP 'pornfetch-signing'
+          if (Test-Path $session) { Remove-Item -LiteralPath $session -Recurse -Force }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-${{ matrix.platform }}-${{ matrix.arch }}
+          path: build/release
+          if-no-files-found: error
+  ios:
+    needs: [validate, release-metadata]
+    if: inputs.build_target == 'all' || inputs.build_target == 'ios'
+    uses: ./.github/workflows/ios.yml
+    with:
+      release_version: ${{ inputs.release_version }}
+  publish:
+    needs: [release-metadata, desktop, android, ios]
+    if: inputs.publish && inputs.build_target == 'all'
+    runs-on: ubuntu-24.04
+    environment: stable
+    concurrency: stable-publication
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+      - run: uv sync --locked --no-dev --python 3.13
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: stable-*
+          merge-multiple: true
+          path: build/release
+      - name: Verify the full release, sign and publish
+        env:
+          RELEASE_TIMESTAMP: ${{ needs.release-metadata.outputs.timestamp }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          CLI_UPDATE_SIGNING_KEY: ${{ secrets.CLI_UPDATE_SIGNING_KEY }}
+          WEBSITE_RELEASE_TOKEN: ${{ secrets.WEBSITE_RELEASE_TOKEN }}
+        run: uv run --no-sync python -m tools.publish
+  github-release:
+    needs: publish
+    if: inputs.create_release
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: stable-*
+          merge-multiple: true
+          path: build/release
+      - name: Mirror Stable packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          cd build/release/files
+          sha256sum LeakedZone-* > SHA256SUMS
+          printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/notes"
+          gh release create "v$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Stable $RELEASE_VERSION" --notes-file "$RUNNER_TEMP/notes" LeakedZone-* SHA256SUMS
+  android:
+    name: Android (${{ matrix.arch }})
+    needs: [validate, release-metadata]
+    if: inputs.build_target == 'all' || inputs.build_target == 'android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: signing
+    defaults:
+      run:
+        working-directory: build/reference
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            abi: arm64-v8a
+          - arch: armv7a
+            abi: armeabi-v7a
+          - arch: x86_64
+            abi: x86_64
+          - arch: i686
+            abi: x86
+    env:
+      PORN_FETCH: ${{ github.workspace }}/build/reference
+      ANDROID_ARCH: ${{ matrix.arch }}
+      ANDROID_ABI: ${{ matrix.abi }}
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: EchterAlsFake/Porn_Fetch
+          ref: d7101347a16f34b7cbb3b9a6417f86d778bfccc3
+          path: build/reference
+          persist-credentials: false
+      - name: Configure external Android build environment
+        run: |
+          # Qt scans the project for QML; keep the host venv and wheels outside it.
+          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/android-venv" >> "$GITHUB_ENV"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/android-venv" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+
+      - name: Install Android host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ant build-essential git zip unzip autoconf automake libtool pkg-config cmake ninja-build zlib1g-dev libffi-dev libssl-dev libltdl-dev gettext libncurses-dev libtinfo6 libegl1 libgl1 libxkbcommon0 libdbus-1-3
+          uv sync --no-dev --extra gui --extra android-build
+          # Upstream's Cython 3 support; released Buildozer 1.6.0 still requires Cython <3.
+          uv pip install --python "$VIRTUAL_ENV/bin/python" "PySide6==6.12.0" pip \
+            "buildozer @ git+https://github.com/kivy/buildozer.git@fe2a18cfedd28d45329d47eae8545c81c6e8fe9a" "cython==3.3.0"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+
+      - name: Configure JDK 21, Android SDK 36 and NDK r28c
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          printf '%s\n' y y y y y y y y y y y y y y y y | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          {
+            echo "JAVA_HOME=$JAVA_HOME"
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$JAVA_HOME/bin"
+            echo "$ANDROID_HOME/build-tools/36.0.0"
+            echo "$ANDROID_HOME/platform-tools"
+          } >> "$GITHUB_PATH"
+
+      - name: Expose Android SDK tools for Buildozer
+        shell: bash
+        run: |
+          # Buildozer 1.6 still resolves sdkmanager through tools/bin.
+          # Link the full tools directory so sdkmanager also finds its JARs.
+          if [ ! -e "$ANDROID_HOME/tools" ]; then
+            ln -s "$ANDROID_HOME/cmdline-tools/latest" "$ANDROID_HOME/tools"
+          fi
+          "$ANDROID_HOME/tools/bin/sdkmanager" --version
+
+      - name: Download and verify Python 3.15 Android wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHEELS_RELEASE: "6.12.0-api28"
+        run: |
+          WHEELS_DIR="$RUNNER_TEMP/android-wheels"
+          mkdir -p "$WHEELS_DIR"
+          gh release download "$WHEELS_RELEASE" --repo EchterAlsFake/PySide6-to-Android --dir "$WHEELS_DIR" \
+            --pattern "pyside6-6.12.0-6.12.0-cp315-cp315-android_${ANDROID_ARCH}.whl" \
+            --pattern "shiboken6-6.12.0-6.12.0-cp315-cp315-android_${ANDROID_ARCH}.whl"
+          cd "$WHEELS_DIR"
+          # Pin the selected wheels, independent of additions to the release's SHA256SUMS.
+          grep -E " (pyside6|shiboken6)-6\.12\.0-6\.12\.0-cp315-cp315-android_${ANDROID_ARCH}\.whl$" \
+            "$PORN_FETCH/packaging/android_wheels.sha256" > selected.sha256
+          test "$(wc -l < selected.sha256)" -eq 2
+          sha256sum --check --strict selected.sha256
+
+      - name: Apply and verify QtAsyncio and Android deployment patches
+        run: |
+          python scripts/patch_qtasyncio.py "$VIRTUAL_ENV"
+          python scripts/patch_qtasyncio.py "$VIRTUAL_ENV" --verify
+          python scripts/patch_android_deploy.py "$VIRTUAL_ENV"
+          python scripts/patch_android_deploy.py "$VIRTUAL_ENV" --verify
+
+      - name: Prepare Android application and release version
+        env:
+          RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
+          RELEASE_TIMESTAMP: ${{ needs.release-metadata.outputs.timestamp }}
+        run: |
+          python packaging/write_build_version.py "$RELEASE_VERSION" --release-timestamp "$RELEASE_TIMESTAMP" --channel stable
+          python packaging/prepare_android_ci.py --venv "$VIRTUAL_ENV" --version "$RELEASE_VERSION"
+          # Regenerate recipes and JARs from this ABI's patched wheel. The tracked
+          # deployment cache contains paths from a local developer environment.
+          rm -rf -- deployment/jar deployment/recipes/PySide6 deployment/recipes/shiboken6
+          python scripts/patch.py
+          pyside6-rcc --binary --compress-algo zlib --compress 9 src/frontend/resources.qrc -o src/frontend/resources.rcc
+          pyside6-rcc --compress-algo zlib --compress 9 src/frontend/resources.qrc -o src/frontend/UI/resources.py
+
+      - name: Use Google's Maven Central mirror on shared runners
+        run: |
+          # Central rate-limits the shared runner IPs. Cover both the Android
+          # Gradle plugin classpath and application dependencies generated by p4a.
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/central.gradle" <<'GRADLE'
+          gradle.beforeProject { project ->
+              [project.buildscript.repositories, project.repositories].each { repositories ->
+                  repositories.withType(MavenArtifactRepository).all { repo ->
+                      if (repo.url?.host == 'repo.maven.apache.org') {
+                          repo.url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+                      }
+                  }
+              }
+          }
+          GRADLE
+
+      - name: Build the native Qt runtime for this ABI
+        shell: bash
+        run: |
+          python scripts/build_android.py --architecture "$ANDROID_ARCH" \
+            --wheel-pyside "$RUNNER_TEMP/android-wheels/pyside6-6.12.0-6.12.0-cp315-cp315-android_${ANDROID_ARCH}.whl" \
+            --wheel-shiboken "$RUNNER_TEMP/android-wheels/shiboken6-6.12.0-6.12.0-cp315-cp315-android_${ANDROID_ARCH}.whl" \
+            --venv "$VIRTUAL_ENV" --sdk-path "$ANDROID_HOME" --ndk-path "$ANDROID_NDK_HOME" \
+            --build-mode release --output-dir "$RUNNER_TEMP/android-output" \
+            < /dev/null 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+
+      - name: Assemble LeakedZone with the native runtime
+        working-directory: .
+        run: |
+          unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV
+          uv sync --locked --python 3.13 --no-dev
+          .venv/bin/python tools/stamp.py
+          bash tools/android-native.sh
+          .venv/bin/python tools/android.py --release
+          mkdir -p build/release/files
+          cp build/LeakedZone-release.apk "build/release/files/LeakedZone-android-$ANDROID_ABI.apk"
+      - name: Align, sign and verify the release APK
+        working-directory: .
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python build/reference/packaging/sign_website_apks.py build/release/files
+          apksigner verify --verbose build/release/files/*.apk
+          rm -f build/release/files/*.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-android-${{ matrix.abi }}
+          path: build/release
+          if-no-files-found: error

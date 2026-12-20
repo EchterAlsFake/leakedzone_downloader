@@ -16,11 +16,15 @@ subprocess.run(
         "PyInstaller",
         "--noconfirm",
         "--windowed",
+        "--osx-bundle-identifier",
+        "me.echteralsfake.leakedzone",
         "--onedir",
         "--name",
         name,
         "--add-data",
         "downloader/qml:downloader/qml",
+        "--add-data",
+        "downloader/update_root.json:downloader",
         "--hidden-import",
         "PySide6.QtSvg",
         "--hidden-import",
@@ -48,8 +52,9 @@ subprocess.run(
     timeout=45,
     check=True,
 )
-archive = f"dist/{name}-{sys.platform}"
-if sys.platform == "darwin":
-    subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, archive + ".zip"], check=True)
-else:
-    shutil.make_archive(archive, "zip" if os.name == "nt" else "gztar", "dist", name)
+if "--stage" not in sys.argv:
+    archive = f"dist/{name}-{sys.platform}"
+    if sys.platform == "darwin":
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, archive + ".zip"], check=True)
+    else:
+        shutil.make_archive(archive, "zip" if os.name == "nt" else "gztar", "dist", name)

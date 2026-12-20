@@ -222,3 +222,88 @@ async def test_incomplete_segment_never_counts(tmp_path, monkeypatch):
         )
     assert events[-1] == ("Downloading", 188, 1, 2)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["photo", "video"])
+async def test_retry_rewinds_only_failed_request(tmp_path, monkeypatch, kind):
+    packet = b"G" + bytes(187)
+    original = downloads._transfer
+    calls, events = [], []
+    fail_at = 1 if kind == "photo" else 2
+
+    async def interrupted(cdn, url, mime, output):
+        calls.append(url)
+        if len(calls) == fail_at:
+            output.write(b"partial")
+            raise media.errors.NetworkError("Unexpected HTTP 503.")
+        await original(cdn, url, mime, output)
+
+    monkeypatch.setattr(media, "RETRY_DELAYS", (0,))
+    monkeypatch.setattr(downloads, "_transfer", interrupted)
+    result = await transfer(
+        monkeypatch,
+        tmp_path,
+        kind,
+        [packet, packet * 2],
+        False,
+        lambda *args: events.append(args),
+    )
+    assert calls[-1] == calls[-2] and len(calls) == fail_at + 1
+    assert Path(result["path"]).read_bytes() == packet * (1 if kind == "photo" else 3)
+    assert any(event[0].startswith("Retry 1") for event in events)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        media.errors.AccessDenied("HTTP 429"),
+        media.errors.BotDetection(),
+        media.errors.NotFound(),
+        media.errors.NetworkError("Unexpected HTTP 400."),
+        media.errors.LayoutError(),
+        media.errors.DownloadError("Invalid MPEG-TS segment."),
+        PermissionError(),
+        FileExistsError(),
+    ],
+)
+async def test_no_retry_permanent_errors(error):
+    calls = []
+
+    async def fail():
+        calls.append(1)
+        raise error
+
+    with pytest.raises(type(error)):
+        await media.retry_network(fail)
+    assert len(calls) == 1
+
+
+async def test_retry_limit_and_cancellation(monkeypatch):
+    waits = []
+
+    async def fail():
+        raise TimeoutError()
+
+    async def wait(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    with pytest.raises(TimeoutError):
+        await media.retry_network(fail)
+    assert waits == [1, 2, 4]
+    started = asyncio.Event()
+    monkeypatch.setattr(asyncio, "sleep", lambda _: asyncio.Event().wait())
+    task = asyncio.create_task(media.retry_network(fail, lambda _: started.set()))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("kind,ext", [("photo", "png"), ("short", "ts"), ("video", "ts")])
+async def test_existing_destination_skips_without_network(tmp_path, kind, ext):
+    link = media.parse_link(f"{PROFILE}/{kind}/12")
+    path = tmp_path / f"demo-{kind}-12.{ext}"
+    path.write_bytes(b"already here")
+    assert await storage.save_new(None, link, tmp_path, False, None) is None
+    assert path.read_bytes() == b"already here"

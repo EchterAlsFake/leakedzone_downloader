@@ -46,7 +46,36 @@ async def save_document(client, link, folder, mp4, progress, tree):
     with TemporaryDirectory(dir=folder, prefix=".export-") as stage:
         result = await media.save(client, link, Path(stage), mp4, progress)
         source = Path(result["path"])
-        uri = tree.rstrip("/") + "/" + bytes(QUrl.toPercentEncoding(source.name)).decode()
+        uri = document_uri(tree, source.name)
         progress("Saving to folder", result["size"])
         await copy_document(source, uri, exclusive=True)
         return {**result, "path": uri}
+
+
+def document_uri(tree, name):
+    return tree.rstrip("/") + "/" + bytes(QUrl.toPercentEncoding(name)).decode()
+
+
+def saved_file(path):
+    if path.startswith("content://"):
+        return QFile(path).exists()
+    try:
+        file = Path(path)
+        return file.is_file() and file.stat().st_size > 0
+    except OSError:
+        return False
+
+
+async def save_new(client, link, folder, mp4, progress, tree=""):
+    # History may have been cleared, or the app may have exited after publishing.
+    # Check provider paths on the I/O thread before making any network request.
+    if tree:
+        if any(saved_file(document_uri(tree, name)) for name in media.output_names(link, mp4)):
+            return None
+        return await save_document(client, link, folder, mp4, progress, tree)
+    try:
+        return await media.save(client, link, folder, mp4, progress)
+    except FileExistsError:
+        if any(saved_file(str(folder / name)) for name in media.output_names(link, mp4)):
+            return None
+        raise

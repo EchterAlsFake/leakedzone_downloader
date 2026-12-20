@@ -181,5 +181,136 @@ def test_clicks(controller, size):
     assert not window.property("history")
     click("settings")
     assert window.findChild(QQuickItem, "changeFolder").isVisible()
+    choice = visible_item(window.contentItem(), "concurrency3")
+    assert choice and not choice.property("primary")
+    point = choice.mapToScene(QPointF(choice.width() / 2, choice.height() / 2)).toPoint()
+    QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point)
+    assert controller.concurrency == 3 and choice.property("primary")
+    click("updates")
+    click("automaticChecks")
+    assert not controller.autoUpdates
+    assert not Controller(
+        controller.state_path, controller.state_path.parent, FakeWorker
+    ).autoUpdates
+    click("checkUpdates")
+    assert controller.updater.busy and controller.worker.calls[-1][0] == "check"
+    click("checkUpdates")
+    assert controller.worker.cancelled == ["check"]
+    controller.finish("check", None, "Cancelled")
+    assert controller.updater.message == "Cancelled"
+    click("checkUpdates")
+    controller.finish("check", {"version": "2.0.0", "notes": "Release notes " * 120}, "")
+    QTest.qWait(20)
+    assert controller.updater.offered == "2.0.0"
+    assert window.findChild(QQuickItem, "checkUpdates").property("text") == "Open downloads"
     window.close()
     assert not errors
+
+
+def test_concurrency_and_pause(controller, tmp_path):
+    c = controller
+    urls = [f"{PROFILE}/video/{i}" for i in range(5)]
+    for url in urls:
+        c.submit(url)
+    c.setConcurrency(2)
+    c.toggle()
+    assert list(c.transfers) == urls[:2]
+    c.worker.calls[1][-1]("Downloading", 123, 8, 10)
+    assert c.transfers[urls[1]]["done"] == 8
+    assert c.transfers[urls[0]]["done"] == 0
+    c.finish(urls[1], None, "Cancelled")
+    assert list(c.transfers) == [urls[0], urls[2]]
+    c.setConcurrency(3)
+    assert list(c.transfers) == [urls[0], urls[2], urls[3]]
+    c.setConcurrency(1)
+    c.finish(urls[0], None, "")
+    assert list(c.transfers) == urls[2:4]
+    c.toggle()
+    c.setConcurrency(4)
+    c.setConcurrency(0)
+    c.setConcurrency(99)
+    c.finish(urls[2], None, "")
+    c.finish(urls[3], None, "")
+    assert not c.running and not c.transfers and len(c.worker.calls) == 4
+    other = Controller(c.state_path, tmp_path, FakeWorker)
+    assert other.concurrency == 4 and not other.running
+
+
+def test_skip_completed_only_while_file_exists(controller, tmp_path):
+    c = controller
+    c.submit(POST)
+    c.toggle()
+    target = tmp_path / "post.mp4"
+    target.write_bytes(b"test")
+    c.finish(POST, {"path": str(target), "size": 4}, "")
+    c = Controller(c.state_path, tmp_path, FakeWorker)
+    messages = []
+    c.message.connect(messages.append)
+    c.submit(POST + "?ref=test")
+    assert not c.jobs and messages[-1] == "Already downloaded."
+    other = PROFILE + "/photo/123"
+    c._posts = [{"url": POST}, {"url": other}]
+    c.selectPosts([POST, other])
+    assert [row["url"] for row in c.jobs] == [other]
+    assert "1 already downloaded" in messages[-1]
+    target.unlink()
+    c.submit(POST)
+    assert len(c.jobs) == 2
+
+
+def test_speed_and_eta(controller, monkeypatch):
+    from downloader import progress
+
+    c = controller
+    c.submit(POST)
+    c.toggle()
+    report = c.worker.calls[-1][-1]
+    clock = iter([1, 3, 5, 6, 8, 12, 14])
+    monkeypatch.setattr(progress, "monotonic", lambda: next(clock))
+    report("Downloading", 0, 0, 10)
+    report("Downloading", 2048, 2, 10)
+    assert c.transfers[POST]["stats"] == "1.0 KB/s  ·  ~8s left"
+    report("Downloading", 4096, 4, 10)
+    report("Retry 1 of 3 in 1s", 4096, 4, 10)
+    assert not c.transfers[POST]["stats"] and c.progress.startswith("Retry")
+    report("Downloading", 4096, 4, 10)
+    report("Downloading", 5120, 5, 10)
+    assert c.transfers[POST]["stats"] == "512 B/s  ·  ~10s left"
+    report("Writing MP4", 10240)
+    assert not c.transfers[POST]["stats"]
+    report("Downloading", 0)
+    report("Downloading", 2048, 0, 0, 8192)
+    assert c.transfers[POST]["stats"] == "1.0 KB/s  ·  ~6s left"
+
+
+def test_background_lifetime(controller, monkeypatch):
+    from downloader import background
+
+    class Service:
+        def __init__(self):
+            self.commands = []
+
+        def __call__(self, command):
+            self.commands.append(command)
+            return command != -1
+
+    service = Service()
+    monkeypatch.setattr(background, "CDLL", lambda _: type("Lib", (), {"lz_queue": service}))
+    c = controller
+    monitor = background.BackgroundDownloads(c)
+    c.submit(POST)
+    other = PROFILE + "/short/4"
+    c.submit(other)
+    assert not service.commands
+    c.toggle()
+    c.finish(POST, None, "")
+    assert service.commands == [1] and monitor.watch.isActive()
+    c.toggle()
+    assert service.commands == [1]
+    c.finish(other, None, "Cancelled")
+    assert service.commands == [1, 0] and not monitor.watch.isActive()
+    c.retry(other)
+    monitor.check()
+    assert not c.running and c.worker.cancelled == [other]
+    c.finish(other, None, "Cancelled")
+    assert service.commands == [1, 0, 1, -1, 0]

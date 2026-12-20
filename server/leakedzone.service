@@ -1,0 +1,25 @@
+[Unit]
+Description=LeakedZone Stable release origin
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=leakedzone
+WorkingDirectory=/opt/leakedzone
+EnvironmentFile=/etc/leakedzone.env
+ExecStart=/opt/leakedzone/.venv/bin/python -B -m server.app
+Restart=on-failure
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

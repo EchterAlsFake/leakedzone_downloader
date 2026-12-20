@@ -11,13 +11,10 @@ from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from . import media, storage
+from .progress import Progress, amount
+from .update_ui import UpdateUI
 
-
-def amount(size):
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{size} B"
-        size /= 1024
+MAX_DOWNLOADS = 4
 
 
 class Worker:
@@ -92,7 +89,7 @@ class Controller(QObject):
     added = Signal()
     showProfile = Signal()
     _result = Signal(str, object, str)
-    _transfer_progress = Signal(str, str, int, int)
+    _transfer_progress = Signal(str, object)
 
     def __init__(self, state_path: Path, folder: Path, worker=Worker):
         super().__init__()
@@ -102,16 +99,17 @@ class Controller(QObject):
         self._mp4 = bool(media.ffmpeg())
         self.jobs = []
         self.completed = []
-        self._active = ""
+        self._active = {}
+        self._limit = 1
         self._running = False
-        self._progress = ""
-        self._segments_done = self._segments_total = 0
         self.profile = None
         self._posts = []
         self._busy = False
         self._more = False
         self._error = ""
         self.request = 0
+        self._auto = True
+        self._updates = UpdateUI(self)
         if media.IOS:
             import _ios_folder
 
@@ -138,8 +136,10 @@ class Controller(QObject):
             elif not media.MOBILE:
                 self._folder = Path(state["folder"])
             self._mp4 = bool(state["mp4"]) and bool(media.ffmpeg())
-            for url in state["queue"]:
-                self._enqueue(media.parse_link(url))
+            self._auto = state.get("autoUpdates", True) is True
+            limit = state.get("concurrency")
+            if type(limit) is int and 1 <= limit <= MAX_DOWNLOADS:
+                self._limit = limit
             for item in state["history"]:
                 link = media.parse_link(item["url"])
                 path = Path(item["path"])
@@ -153,6 +153,8 @@ class Controller(QObject):
                     in {".jpg", ".jpeg", ".webp", ".gif", ".png", ".ts", ".mp4"}
                 ):
                     self.completed.append({**item, "path": item["path"] if document else str(path)})
+            for url in state["queue"]:
+                self._enqueue(media.parse_link(url))
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             self._error = "Could not read the previous session."
 
@@ -164,6 +166,8 @@ class Controller(QObject):
                 "folder": str(self._folder),
                 "tree": self._tree,
                 "mp4": self._mp4,
+                "autoUpdates": self._auto,
+                "concurrency": self._limit,
                 "queue": [item["url"] for item in self.jobs],
                 "history": self.completed,
             }
@@ -175,7 +179,11 @@ class Controller(QObject):
 
     def _enqueue(self, link):
         if not link.kind or any(item["url"] == link.url for item in self.jobs):
-            return False
+            return "Already queued"
+        if any(
+            item["url"] == link.url and storage.saved_file(item["path"]) for item in self.completed
+        ):
+            return "Already downloaded"
         self.jobs.append(
             {
                 "url": link.url,
@@ -185,15 +193,38 @@ class Controller(QObject):
                 "error": "",
             }
         )
-        return True
+        return ""
+
+    updater = Property(QObject, lambda self: self._updates, constant=True)
+    autoUpdates = Property(bool, lambda self: self._auto, notify=changed)
+
+    @Slot(bool)
+    def setAutoUpdates(self, enabled):
+        self._auto = enabled
+        self.persist()
 
     queue = Property("QVariantList", lambda self: self.jobs, notify=changed)
     history = Property("QVariantList", lambda self: self.completed, notify=changed)
-    active = Property(str, lambda self: self._active, notify=changed)
     running = Property(bool, lambda self: self._running, notify=changed)
-    progress = Property(str, lambda self: self._progress, notify=progressChanged)
-    segmentsDone = Property(int, lambda self: self._segments_done, notify=progressChanged)
-    segmentsTotal = Property(int, lambda self: self._segments_total, notify=progressChanged)
+    concurrency = Property(int, lambda self: self._limit, notify=changed)
+    maxConcurrency = Property(int, lambda self: MAX_DOWNLOADS, constant=True)
+    transfers = Property("QVariantMap", lambda self: self._active, notify=progressChanged)
+
+    @property
+    def active(self):
+        return next(iter(self._active), "")
+
+    @property
+    def progress(self):
+        return self._active[self.active]["label"] if self._active else ""
+
+    @property
+    def segmentsDone(self):
+        return self._active[self.active]["done"] if self._active else 0
+
+    @property
+    def segmentsTotal(self):
+        return self._active[self.active]["total"] if self._active else 0
 
     @Property(str, notify=changed)
     def folder(self):
@@ -236,11 +267,11 @@ class Controller(QObject):
             self.profile = link
             self.showProfile.emit()
             self.listPosts("video", "", False)
-        elif self._enqueue(link):
-            self.persist()
-            self.added.emit()
+        elif reason := self._enqueue(link):
+            self.message.emit(reason + ".")
         else:
-            self.message.emit("This post is already in your queue.")
+            self.advance(save=True)
+            self.added.emit()
 
     @Slot(str, str, bool)
     def listPosts(self, kind, sort, more):
@@ -267,53 +298,68 @@ class Controller(QObject):
     @Slot("QVariantList")
     def selectPosts(self, urls):
         chosen = set(urls)
-        count = sum(
+        reasons = [
             self._enqueue(media.parse_link(p["url"])) for p in self._posts if p["url"] in chosen
-        )
-        self.persist()
+        ]
+        self.advance(save=True)
         self.added.emit()
-        self.message.emit(f"Added {count} to the queue." if count else "Already in the queue.")
+        summary = [f"Added {reasons.count('')}"]
+        for reason in ("Already downloaded", "Already queued"):
+            if count := reasons.count(reason):
+                summary.append(f"{count} {reason.lower()}")
+        self.message.emit("  ·  ".join(summary))
+
+    @Slot(int)
+    def setConcurrency(self, limit):
+        if 1 <= limit <= MAX_DOWNLOADS and limit != self._limit:
+            self._limit = limit
+            self.advance(save=True)
 
     @Slot()
     def toggle(self):
         self._running = not self._running
         self.advance()
 
-    def advance(self):
-        if self._running and not self._active:
-            row = next((x for x in self.jobs if not x["error"]), None)
-            if row:
-                url = self._active = row["url"]
-                self.update_progress(url, "Preparing")
-
-                def progress(phase, size, completed=0, total=0):
-                    unit = "segment" if total == 1 else "segments"
-                    label = f"{completed} / {total} {unit}" if total else phase
-                    if size:
-                        label += "  ·  " + amount(size)
-                    self._transfer_progress.emit(url, label, completed, total)
-
+    def advance(self, *, save=False):
+        if self._updates.installing:
+            self._running = False
+            self.message.emit("Wait for the app update to finish.")
+        if self._running:
+            for row in self.jobs:
+                if len(self._active) >= self._limit:
+                    break
+                url = row["url"]
+                if row["error"] or url in self._active:
+                    continue
+                self._active[url] = {}
+                progress = Progress(url, self._transfer_progress.emit)
+                progress("Preparing", 0)
                 args = (media.parse_link(url), self._folder, self._mp4, progress)
                 if self._tree:
-                    self.worker.start(url, storage.save_document, *args, self._tree)
-                else:
-                    self.worker.start(url, media.save, *args)
-            else:
+                    args += (self._tree,)
+                self.worker.start(url, storage.save_new, *args)
+            if not self._active:
                 self._running = False
                 if self.jobs:
                     self.message.emit("Retry or remove the remaining items.")
-        self.changed.emit()
+        # Notify platform services after refilling the queue. An intermediate
+        # empty active set would require restarting a service from the background.
+        if save:
+            self.persist()
+        else:
+            self.changed.emit()
 
-    @Slot(str, str, int, int)
-    def update_progress(self, url, text, completed=0, total=0):
-        if url == self._active:
-            self._progress = text
-            self._segments_done = completed
-            self._segments_total = total
+    @Slot(str, object)
+    def update_progress(self, url, snapshot):
+        if url in self._active:
+            self._active[url] = snapshot
             self.progressChanged.emit()
 
     @Slot(str, object, str)
     def finish(self, key, result, error):
+        if key in ("check", "install"):
+            self._updates.finish(key, result, error)
+            return
         if key == "export":
             self.message.emit(
                 "Export failed. Choose another location." if error else "File exported."
@@ -331,16 +377,19 @@ class Controller(QObject):
                 self.pages -= 1
             self.changed.emit()
             return
-        if key != self._active:
+        if key not in self._active:
             return
         row = next(x for x in self.jobs if x["url"] == key)
-        self._active = ""
-        self.update_progress("", "")
+        del self._active[key]
+        self.progressChanged.emit()
         if error:
             row["error"] = error
             if error != "Cancelled":
                 self._running = False
                 self.message.emit(error)
+        elif result is None:
+            self.jobs.remove(row)
+            self.message.emit("Skipped " + row["title"] + ". File already exists.")
         else:
             self.jobs.remove(row)
             self.completed.insert(
@@ -355,12 +404,11 @@ class Controller(QObject):
                 },
             )
             self.message.emit("Saved " + Path(result["path"]).name)
-        self.persist()
-        self.advance()
+        self.advance(save=True)
 
     @Slot(str)
     def remove(self, url):
-        if self._active == url:
+        if url in self._active:
             self.worker.cancel(url)
         else:
             self.jobs = [x for x in self.jobs if x["url"] != url]
@@ -369,7 +417,7 @@ class Controller(QObject):
     @Slot(str)
     def retry(self, url):
         for row in self.jobs:
-            if row["url"] == url:
+            if row["url"] == url and row["error"]:
                 row["error"] = ""
                 self._running = True
                 self.advance()
@@ -455,6 +503,13 @@ class Controller(QObject):
     def setMp4(self, enabled):
         self._mp4 = enabled and bool(media.ffmpeg())
         self.persist()
+
+    def stopBackground(self):
+        self._running = False
+        for url in self._active:
+            self.worker.cancel(url)
+        self.changed.emit()
+        self.message.emit("Android stopped background downloads. Retry when ready.")
 
     @Slot()
     def close(self):

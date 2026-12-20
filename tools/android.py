@@ -1,7 +1,8 @@
-"""Assemble a clean Qt bootstrap around an existing p4a ARM64 runtime."""
+"""Assemble a clean Qt bootstrap around an existing p4a runtime for one ABI."""
 
 import hashlib
 import os
+import runpy
 import shutil
 import subprocess
 import sysconfig
@@ -11,8 +12,16 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 ref = Path(os.environ.get("PORN_FETCH", root.parent / "Porn_Fetch")).resolve()
 platform = ref / ".buildozer/android/platform"
-runtime = platform / "build-arm64-v8a/dists/app"
-abi = "arm64-v8a"
+abi = os.environ.get("ANDROID_ABI", "arm64-v8a")
+triplet = {
+    "arm64-v8a": "aarch64-linux-android",
+    "armeabi-v7a": "armv7a-linux-androideabi",
+    "x86": "i686-linux-android",
+    "x86_64": "x86_64-linux-android",
+}[abi]
+runtime = platform / f"build-{abi}/dists/app"
+identity = runpy.run_path(str(root / "downloader/version.py"))
+mode = "release" if "--release" in os.sys.argv else "debug"
 build = root / "build"
 project = build / "android"
 main = project / "src/main"
@@ -34,6 +43,27 @@ for name in ["gradle", "src/main/libs", "src/main/java"]:
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("PornFetch*", "PythonActivity.java"),
     )
+service = main / "java" / app_id.replace(".", "/")
+service.mkdir(parents=True, exist_ok=True)
+for source in (root / "tools/android").glob("*.java"):
+    shutil.copy2(source, service)
+ndk = Path(
+    os.environ.get(
+        "ANDROID_NDK_HOME", Path.home() / ".pyside6_android_deploy/android-ndk/android-ndk-r28c"
+    )
+)
+subprocess.run(
+    [
+        ndk / f"toolchains/llvm/prebuilt/linux-x86_64/bin/{triplet}28-clang",
+        "-shared",
+        "-fPIC",
+        "-Wl,-z,max-page-size=16384",
+        root / "tools/android/queue.c",
+        "-o",
+        native / "liblzqueue.so",
+    ],
+    check=True,
+)
 java = Path("src/main/java/org/kivy/android/PythonActivity.java")
 shutil.copy2(
     platform / "python-for-android/pythonforandroid/bootstraps/qt/build" / java, project / java
@@ -42,7 +72,17 @@ shutil.copy2(
 activity = project / java
 signature = "protected void onActivityResult(int requestCode, int resultCode, Intent intent) {"
 text = activity.read_text()
-assert signature in text
+assert signature in text and "extends QtActivity {" in text
+text = text.replace(
+    "extends QtActivity {",
+    """extends QtActivity {
+    static { System.loadLibrary("lzqueue"); }
+    private static native void setNativeEnvironment(String key, String value);""",
+).replace("android.system.Os.setenv(key, value, true);", "setNativeEnvironment(key, value);")
+text = text.replace(
+    'setEnvironmentVariable("ANDROID_ENTRYPOINT"',
+    f'setEnvironmentVariable("LZ_ABI", "{abi}");\n        setEnvironmentVariable("ANDROID_ENTRYPOINT"',
+)
 activity.write_text(
     text.replace(
         signature,
@@ -62,8 +102,10 @@ activity.write_text(
         super.onActivityResult(requestCode, resultCode, intent);""",
     )
 )
+for name in ("libpornfetch_pocketbase.so", "libTor.so"):
+    (native / name).unlink(missing_ok=True)
 for lib in (runtime / "libs" / abi).glob("*.so"):
-    if lib.name != "libpybundle.so":
+    if lib.name not in {"libpybundle.so", "libpornfetch_pocketbase.so", "libTor.so"}:
         shutil.copy2(lib, native)
 shutil.copy2(runtime / "src/main/res/values/libs.xml", main / "res/values")
 shutil.copy2(
@@ -71,7 +113,8 @@ shutil.copy2(
 )
 (project / "local.properties").write_text(f"sdk.dir={sdk}\n")
 (project / "settings.gradle").write_text('rootProject.name = "LeakedZone"\n')
-(project / "build.gradle").write_text("""
+(project / "build.gradle").write_text(
+    """
 buildscript {
     repositories { google(); mavenCentral() }
     dependencies { classpath 'com.android.tools.build:gradle:8.11.0' }
@@ -84,23 +127,33 @@ android {
     defaultConfig {
         minSdk 28
         targetSdk 36
-        versionCode 1
-        versionName '0.1.0'
+        versionCode @CODE@
+        versionName '@VERSION@'
     }
     sourceSets.main.jniLibs.srcDir 'libs'
     packagingOptions.jniLibs.useLegacyPackaging = true
 }
 dependencies { implementation fileTree(dir: 'src/main/libs', include: ['*.jar']) }
-""")
+""".replace("@CODE@", str(identity["BUILD"])).replace("@VERSION@", identity["VERSION"])
+)
 (
     main / "AndroidManifest.xml"
 ).write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 <uses-permission android:name="android.permission.INTERNET"/>
 <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+<uses-permission android:name="android.permission.WAKE_LOCK"/>
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 <application android:name="org.qtproject.qt.android.bindings.QtApplication"
     android:label="@string/app_name" android:icon="@mipmap/icon" android:allowBackup="false"
     android:hardwareAccelerated="true" android:theme="@android:style/Theme.Material.NoActionBar">
     <meta-data android:name="wakelock" android:value="0"/>
+    <provider android:name=".UpdateProvider" android:authorities="me.echteralsfake.leakedzone.updates"
+        android:exported="false" android:grantUriPermissions="true"/>
+    <service android:name=".DownloadService" android:exported="false"
+        android:foregroundServiceType="dataSync" android:stopWithTask="true"/>
     <activity android:name="org.kivy.android.PythonActivity" android:exported="true"
         android:windowSoftInputMode="adjustResize" android:launchMode="singleTask"
         android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|fontScale|uiMode|screenSize|smallestScreenSize|layoutDirection|density">
@@ -108,6 +161,7 @@ dependencies { implementation fileTree(dir: 'src/main/libs', include: ['*.jar'])
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
         </intent-filter>
+        <meta-data android:name="android.app.background_running" android:value="true"/>
         <meta-data android:name="android.app.lib_name" android:value="main"/>
         <meta-data android:name="android.app.extract_android_style" android:value="minimal"/>
     </activity>
@@ -139,12 +193,15 @@ with tarfile.open(
     for name in ("modules", "stdlib.zip"):
         out.add(bundle / name, "_python_bundle/" + name, filter=clean)
     prefix = "_python_bundle/site-packages/"
-    for name in ("PySide6", "shiboken6", "_cffi_backend.so", "selectolax"):
+    for name in ("PySide6", "shiboken6", "_cffi_backend.so", "selectolax", "cryptography"):
         out.add(bundle / "site-packages" / name, prefix + name, filter=clean)
     for name in (
         "cffi",
         "pycparser",
         "certifi",
+        "tuf",
+        "securesystemslib",
+        "urllib3",
         "leakedzone_api",
         "base_api",
         "tenacity",
@@ -155,6 +212,9 @@ with tarfile.open(
     out.add(build / "curl_cffi-0.17.1/curl_cffi", prefix + "curl_cffi", filter=clean)
     for package in [
         "curl_cffi",
+        "tuf",
+        "securesystemslib",
+        "urllib3",
         "unofficial_api_for_leakedzone",
         "eaf_base_api",
         "certifi",
@@ -175,6 +235,6 @@ for path in [archive, pybundle]:
 <string name="private_version">{version.hexdigest()}</string>
 <string name="presplash_color">#121319</string>
 </resources>""")
-subprocess.run(["./gradlew", "assembleDebug", "--max-workers=3"], cwd=project, check=True)
-apk = next((project / "build/outputs/apk/debug").glob("*.apk"))
-shutil.copy2(apk, build / "LeakedZone-debug.apk")
+subprocess.run(["./gradlew", "assemble" + mode.title(), "--max-workers=3"], cwd=project, check=True)
+apk = next((project / "build/outputs/apk" / mode).glob("*.apk"))
+shutil.copy2(apk, build / f"LeakedZone-{mode}.apk")

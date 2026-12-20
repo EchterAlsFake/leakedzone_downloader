@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import sys
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from base_api import BaseCore, MediaLoadError
 from base_api.modules.config import RuntimeConfig
+from curl_cffi.requests.exceptions import SSLError
 from leakedzone_api import Client, MediaKind, MediaSort, errors
 from leakedzone_api.modules import downloads, parsing
 
@@ -83,7 +84,41 @@ def new_core():
     return BaseCore(config)
 
 
-async def browse(client: Client, profile: Link, kind: str, pages: int, sort: str):
+RETRY_DELAYS = (1, 2, 4)
+
+
+def transient(exc):
+    if isinstance(exc, MediaLoadError):
+        return transient(exc.original_error)
+    if isinstance(exc, errors.NetworkError):
+        # The pinned client maps HTTP errors to text and suppresses curl's exception.
+        if isinstance(exc.__context__, SSLError):
+            return False
+        status = re.search(r"HTTP (\d{3})", str(exc))
+        return not status or int(status[1]) in {408, 500, 502, 503, 504}
+    if isinstance(exc, errors.DownloadError):
+        return str(exc) == "Empty or incomplete media response."
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+async def retry_network(operation, on_retry=None):
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return await operation()
+        except Exception as exc:
+            if attempt == len(RETRY_DELAYS) or not transient(exc):
+                raise
+            delay = RETRY_DELAYS[attempt]
+            if on_retry:
+                on_retry(f"Retry {attempt + 1} of {len(RETRY_DELAYS)} in {delay}s")
+            await asyncio.sleep(delay)
+
+
+async def browse(client, profile, kind, pages, sort):
+    return await retry_network(lambda: _browse(client, profile, kind, pages, sort))
+
+
+async def _browse(client: Client, profile: Link, kind: str, pages: int, sort: str):
     if profile.kind or not 1 <= pages:
         raise ValueError("Expected a creator URL and a positive page number.")
     creator = await client.get_creator(profile.url, load_html=False)
@@ -126,12 +161,12 @@ def describe_error(exc):
         return "File already exists. Choose another destination."
     if isinstance(exc, PermissionError):
         return "Cannot write to that folder."
+    if isinstance(exc, (errors.NetworkError, TimeoutError, ConnectionError)):
+        return "Connection failed. Check your network and try again."
     if isinstance(exc, OSError):
         return exc.strerror or "Check available space and folder permissions."
     if isinstance(exc, errors.DownloadError):
         return str(exc)
-    if isinstance(exc, errors.NetworkError):
-        return "Connection failed. Check your network and try again."
     return "Could not finish this request. Check the URL and try again."
 
 
@@ -195,22 +230,95 @@ def publish(source: Path, target: Path):
         raise
 
 
-async def download_stream(client: Client, link: Link, target: Path, progress):
-    """Report only complete, validated segments from the same playlist we transfer."""
-    # The pinned 1.0.0 client exposes no progress callback. Reuse its playlist
-    # and transfer helpers here so we keep the API's URL and response checks.
-    progress("Reading playlist", 0)
-    main = parsing.content(await client._html(link.url))
-    kind = MediaKind(link.kind)
-    playlist = downloads._playlist_url(main, link.url, kind)
-    title = parsing.video(main, link.url).title if kind == MediaKind.VIDEO else link.label
-    segments = downloads._segments(await client._get_text(playlist, playlist_for=link.url))
-    total = len(segments)
-    progress("Downloading", 0, 0, total)
+class MediaSession(downloads.AsyncSession):
+    """Observe the response length without bypassing the client's media validation."""
+
+    length = 0
+
+    @asynccontextmanager
+    async def stream(self, *args, **kwargs):
+        self.length = 0
+        async with super().stream(*args, **kwargs) as response:
+            length = response.headers.get("content-length", "")
+            if not response.headers.get("content-encoding") and length.isdecimal():
+                self.length = int(length)
+            yield response
+
+
+async def transfer_part(cdn, url, mime, output, progress, done, total):
+    offset = output.tell()
+
+    async def monitor():
+        while True:
+            await asyncio.sleep(0.5)
+            # Only validated segments count. Bytes within this request
+            # are useful for live speed even before the first one ends.
+            estimate = offset * total / done if done else cdn.length * max(total, 1)
+            progress("Downloading", output.tell(), done, total, estimate)
+
+    async def attempt():
+        if retrying:
+            progress("Downloading", offset, done, total)
+        monitor_task = asyncio.create_task(monitor())
+        try:
+            await downloads._transfer(cdn, url, mime, output)
+        finally:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+
+    retrying = False
+
+    def retry(label):
+        nonlocal retrying
+        retrying = True
+        output.seek(offset)
+        output.truncate()
+        progress(label, offset, done, total)
+
+    await retry_network(attempt, retry)
+
+
+async def transfer(cdn, urls, mime, target, progress):
+    photo = mime != "video/mp2t"
+    total = 0 if photo else len(urls)
+    with target.open("wb") as output:
+        progress("Downloading", 0, 0, total)
+        for done, url in enumerate(urls):
+            await transfer_part(cdn, url, mime, output, progress, done, total)
+            if not photo:
+                progress("Downloading", output.tell(), done + 1, total)
+
+
+async def download(client: Client, link: Link, stage: Path, progress):
+    # Reuse the pinned client's URL, playlist, MIME and integrity checks.
+    photo = link.kind == "photo"
+
+    def status(phase):
+        progress(phase, 0)
+
+    status("Reading post" if photo else "Reading playlist")
+    main = parsing.content(await retry_network(lambda: client._html(link.url), status))
+    title = link.label
+    if photo:
+        source = downloads._photo(main, link.post_id)
+        suffix = Path(urlsplit(source).path).suffix.lower()
+        mime = downloads._IMAGE_TYPES[suffix]
+        urls = [source]
+    else:
+        kind = MediaKind(link.kind)
+        playlist = downloads._playlist_url(main, link.url, kind)
+        if kind == MediaKind.VIDEO:
+            title = parsing.video(main, link.url).title
+        text = await retry_network(
+            lambda: client._get_text(playlist, playlist_for=link.url), status
+        )
+        urls = downloads._segments(text)
+        mime, suffix = "video/mp2t", ".ts"
 
     # Keep catalogue cookies and credentials out of the CDN session.
+    target = stage / ("media" + suffix)
     config = client.core.configuration
-    async with downloads.AsyncSession(
+    async with MediaSession(
         proxy=config.proxy,
         proxy_auth=config.proxy_auth,
         trust_env=config.trust_env,
@@ -218,52 +326,35 @@ async def download_stream(client: Client, link: Link, target: Path, progress):
         timeout=config.timeout,
         discard_cookies=True,
     ) as cdn:
-        with target.open("wb") as output:
-            for completed, url in enumerate(segments, start=1):
-                await downloads._transfer(cdn, url, "video/mp2t", output)
-                progress("Downloading", output.tell(), completed, total)
-    return title
+        await transfer(cdn, urls, mime, target, progress)
+    return target, title
 
 
-async def download_photo(client: Client, link: Link, stage: Path, progress):
-    async def watch():
-        while True:
-            with suppress(OSError):
-                size = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
-                progress("Downloading", size)
-            await asyncio.sleep(0.5)
+def basename(link):
+    return f"{link.handle}-{link.kind}-{link.post_id}"
 
-    monitor = asyncio.create_task(watch())
-    try:
-        return await client.download(link.url, stage, overwrite=True)
-    finally:
-        monitor.cancel()
-        await asyncio.gather(monitor, return_exceptions=True)
+
+def output_names(link, mp4):
+    suffixes = downloads._IMAGE_TYPES if link.kind == "photo" else [".mp4" if mp4 else ".ts"]
+    return [basename(link) + suffix for suffix in suffixes]
 
 
 async def save(client: Client, link: Link, folder: Path, mp4: bool, progress):
     if not link.kind:
         raise ValueError("Select a post first.")
     folder.mkdir(parents=True, exist_ok=True)
-    name = f"{link.handle}-{link.kind}-{link.post_id}"
-    title = link.label
-    if link.kind != "photo":
-        if (folder / (name + (".mp4" if mp4 else ".ts"))).exists():
-            raise FileExistsError()
-        if mp4 and not ffmpeg():
-            raise errors.DownloadError("Install FFmpeg or choose MPEG-TS in Settings.")
+    if any((folder / name).exists() for name in output_names(link, mp4)):
+        raise FileExistsError()
+    if link.kind != "photo" and mp4 and not ffmpeg():
+        raise errors.DownloadError("Install FFmpeg or choose MPEG-TS in Settings.")
     with TemporaryDirectory(prefix=".lz-", dir=folder) as temp:
         stage = Path(temp)
-        if link.kind == "photo":
-            local = await download_photo(client, link, stage, progress)
-        else:
-            local = stage / "stream.ts"
-            title = await download_stream(client, link, local, progress)
+        local, title = await download(client, link, stage, progress)
         if link.kind != "photo" and mp4:
             progress("Writing MP4", local.stat().st_size)
             await mux(local, stage / "output.mp4", link, title)
             local = stage / "output.mp4"
-        target = folder / (name + local.suffix)
+        target = folder / (basename(link) + local.suffix)
         size = local.stat().st_size
         publish(local, target)
         return {"path": str(target), "title": title, "size": size}

@@ -5,12 +5,14 @@ import json
 import os
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 root = Path.cwd()
+identity = runpy.run_path(str(root / "downloader/version.py"))
 kit = root / "build/ios"
 device = Path(os.environ["PORN_FETCH_SOURCE"]) / "ios-lab/device"
 app = kit / "app"
@@ -97,7 +99,7 @@ config["qt"].update(
 )
 config["ios"].update(
     bundle_id="me.echteralsfake.leakedzone",
-    version="0.1.0",
+    version=identity["VERSION"],
     deployment_target="15.0",
     xcframework_path=os.environ["IOS_PYTHON_XCFRAMEWORK"],
     wheel_pyside=str(next(kit.glob("pyside6-*.whl"))),
@@ -111,8 +113,8 @@ output = app / "deployment/ios_arm64"
 plist = output / "Info.plist"
 info = plistlib.loads(plist.read_bytes())
 info.update(
-    CFBundleShortVersionString="0.1.0",
-    CFBundleVersion="1",
+    CFBundleShortVersionString=identity["VERSION"],
+    CFBundleVersion=str(identity["BUILD"]),
     UIFileSharingEnabled=True,
     LSSupportsOpeningDocumentsInPlace=True,
 )

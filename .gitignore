@@ -12,6 +12,11 @@ dist/
 *.ipa
 *.jks
 *.keystore
+*.key
+*.p12
+*.pfx
+*.cer
+*.certSigningRequest
 *.mobileprovision
 .env*
 *.mp4
