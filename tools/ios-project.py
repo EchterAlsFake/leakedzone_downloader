@@ -26,7 +26,8 @@ subprocess.run(
         "-m",
         "pip",
         "install",
-        "--python-version", "3.13",
+        "--python-version",
+        "3.13",
         "--only-binary=:all:",
         "--no-deps",
         "--no-compile",
@@ -57,6 +58,34 @@ shutil.copytree(
 )
 for name in ["_ios_ffmpeg", "_cffi_backend", "curl_cffi/_wrapper", "selectolax/lexbor"]:
     assert (vendor / (name + ".cpython-315-iphoneos.so")).is_file(), name
+headers = Path(os.environ["IOS_PYTHON_XCFRAMEWORK"]) / "ios-arm64/Python.framework/Headers"
+subprocess.run(
+    [
+        "xcrun",
+        "--sdk",
+        "iphoneos",
+        "clang",
+        "-target",
+        "arm64-apple-ios15.0",
+        "-fobjc-arc",
+        "-dynamiclib",
+        "-undefined",
+        "dynamic_lookup",
+        "-O2",
+        "-I",
+        str(headers),
+        "tools/ios-folder.m",
+        "-framework",
+        "UIKit",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "UniformTypeIdentifiers",
+        "-o",
+        str(vendor / "_ios_folder.cpython-315-iphoneos.so"),
+    ],
+    check=True,
+)
 config = configparser.ConfigParser()
 config.read(device / "python-qt-hello/pysidedeploy.spec")
 config["app"].update(

@@ -7,10 +7,10 @@ from pathlib import Path
 from threading import Event, Thread
 
 from leakedzone_api import Client
-from PySide6.QtCore import Property, QFile, QIODevice, QObject, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
-from . import media
+from . import media, storage
 
 
 def amount(size):
@@ -24,12 +24,22 @@ class Worker:
     def __init__(self, emit):
         self.emit = emit
         self.ready = Event()
+        self.error = None
         self.thread = Thread(target=self.run, name="LeakedZone I/O")
         self.thread.start()
         self.ready.wait()
+        if self.error:
+            raise self.error
 
     def run(self):
-        asyncio.run(self.serve())
+        try:
+            asyncio.run(self.serve())
+        except Exception as exc:
+            if self.ready.is_set():
+                raise
+            self.error = exc
+        finally:
+            self.ready.set()
 
     async def serve(self):
         self.loop = asyncio.get_running_loop()
@@ -87,7 +97,8 @@ class Controller(QObject):
     def __init__(self, state_path: Path, folder: Path, worker=Worker):
         super().__init__()
         self.state_path = state_path
-        self._folder = folder
+        self._default = self._folder = folder
+        self._tree = ""
         self._mp4 = bool(media.ffmpeg())
         self.jobs = []
         self.completed = []
@@ -100,6 +111,17 @@ class Controller(QObject):
         self._more = False
         self._error = ""
         self.request = 0
+        if media.IOS:
+            import _ios_folder
+
+            self._ios_picker = _ios_folder
+            location = _ios_folder.restore()
+            if location.startswith("/"):
+                self._folder = Path(location)
+            elif location:
+                QTimer.singleShot(
+                    500, lambda: self.message.emit("Folder access expired. Using app storage.")
+                )
         self._restore()
         self._result.connect(self.finish)
         self._bytes.connect(self.update_progress)
@@ -110,7 +132,9 @@ class Controller(QObject):
             return
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if not media.MOBILE:
+            if media.ANDROID and str(state.get("tree", "")).startswith("content://"):
+                self._tree = state["tree"]
+            elif not media.MOBILE:
                 self._folder = Path(state["folder"])
             self._mp4 = bool(state["mp4"]) and bool(media.ffmpeg())
             for url in state["queue"]:
@@ -118,15 +142,16 @@ class Controller(QObject):
             for item in state["history"]:
                 link = media.parse_link(item["url"])
                 path = Path(item["path"])
-                if media.MOBILE:
-                    path = self._folder / path.name
+                document = media.ANDROID and item["path"].startswith("content://")
+                if media.ANDROID and not document or media.IOS and item.get("in_app", True):
+                    path = self._default / path.name
                 if (
                     link.kind
-                    and path.is_absolute()
+                    and (document or path.is_absolute())
                     and path.suffix.lower()
                     in {".jpg", ".jpeg", ".webp", ".gif", ".png", ".ts", ".mp4"}
                 ):
-                    self.completed.append({**item, "path": str(path)})
+                    self.completed.append({**item, "path": item["path"] if document else str(path)})
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             self._error = "Could not read the previous session."
 
@@ -136,6 +161,7 @@ class Controller(QObject):
             self.state_path.parent.mkdir(exist_ok=True, parents=True)
             data = {
                 "folder": str(self._folder),
+                "tree": self._tree,
                 "mp4": self._mp4,
                 "queue": [item["url"] for item in self.jobs],
                 "history": self.completed,
@@ -165,10 +191,26 @@ class Controller(QObject):
     active = Property(str, lambda self: self._active, notify=changed)
     running = Property(bool, lambda self: self._running, notify=changed)
     progress = Property(str, lambda self: self._progress, notify=progressChanged)
-    folder = Property(str, lambda self: str(self._folder), notify=changed)
+
+    @Property(str, notify=changed)
+    def folder(self):
+        if self._tree:
+            return QUrl(self._tree).path().split("/tree/")[-1].replace("primary:", "")
+        if media.MOBILE and self._folder == self._default:
+            return (
+                "App storage"
+                if media.ANDROID
+                else "On My iPhone / LeakedZone Downloader / LeakedZone"
+            )
+        return str(self._folder)
+
+    customFolder = Property(
+        bool, lambda self: bool(self._tree) or self._folder != self._default, notify=changed
+    )
     mp4 = Property(bool, lambda self: self._mp4, notify=changed)
     hasFFmpeg = Property(bool, lambda self: bool(media.ffmpeg()), constant=True)
     mobile = Property(bool, lambda self: media.MOBILE, constant=True)
+    ios = Property(bool, lambda self: media.IOS, constant=True)
     android = Property(bool, lambda self: media.ANDROID, constant=True)
     handle = Property(str, lambda self: self.profile.handle if self.profile else "", notify=changed)
     posts = Property("QVariantList", lambda self: self._posts, notify=changed)
@@ -244,9 +286,11 @@ class Controller(QObject):
                 def progress(phase, size):
                     self._bytes.emit(url, phase + ("  ·  " + amount(size) if size else ""))
 
-                self.worker.start(
-                    url, media.save, media.parse_link(url), self._folder, self._mp4, progress
-                )
+                args = (media.parse_link(url), self._folder, self._mp4, progress)
+                if self._tree:
+                    self.worker.start(url, storage.save_document, *args, self._tree)
+                else:
+                    self.worker.start(url, media.save, *args)
             else:
                 self._running = False
                 if self.jobs:
@@ -294,6 +338,7 @@ class Controller(QObject):
                 {
                     **row,
                     **result,
+                    "in_app": Path(result["path"]).parent == self._default,
                     "detail": amount(result["size"])
                     + "  ·  "
                     + datetime.now().strftime("%d %b %Y, %H:%M"),
@@ -327,6 +372,10 @@ class Controller(QObject):
 
     @Slot(str)
     def openFile(self, path):
+        if media.ANDROID and path.startswith("content://"):
+            if not QDesktopServices.openUrl(QUrl(path)):
+                self.message.emit("Open the saved file in your file manager.")
+            return
         target = Path(path) if path else self._folder
         if not path:
             try:
@@ -348,27 +397,49 @@ class Controller(QObject):
             return
 
         async def export(client):
-            target = QFile(url.toString())
-            with Path(path).open("rb") as source:
-                if not target.open(QIODevice.WriteOnly):
-                    raise OSError()
-                try:
-                    while chunk := source.read(1024 * 1024):
-                        if target.write(chunk) != len(chunk):
-                            raise OSError()
-                        await asyncio.sleep(0)
-                    if not target.flush():
-                        raise OSError()
-                finally:
-                    target.close()
+            await storage.copy_document(Path(path), storage.encoded(url))
 
         self.worker.start("export", export)
 
+    @Slot()
+    def chooseIOSFolder(self):
+        if not media.IOS or self._active:
+            self.message.emit("Wait for the current download before changing folders.")
+            return
+        self._ios_picker.pick()
+        self._poll_folder()
+
+    def _poll_folder(self):
+        path = self._ios_picker.poll()
+        if path is None:
+            QTimer.singleShot(200, self._poll_folder)
+        elif path == "!":
+            self.message.emit("Unable to access this folder.")
+        elif path:
+            self._folder = Path(path)
+            self.persist()
+
     @Slot(QUrl)
     def setFolder(self, url):
-        if not media.MOBILE and url.isLocalFile() and Path(url.toLocalFile()).is_dir():
+        if media.ANDROID and url.scheme() == "content" and "/tree/" in url.path():
+            self._tree = storage.encoded(url)
+        elif not media.MOBILE and url.isLocalFile() and Path(url.toLocalFile()).is_dir():
             self._folder = Path(url.toLocalFile())
-            self.persist()
+        else:
+            self.message.emit("Choose a writable folder in the system picker.")
+            return
+        self.persist()
+
+    @Slot()
+    def resetFolder(self):
+        if media.IOS:
+            if self._active:
+                self.message.emit("Wait for the current download before changing folders.")
+                return
+            self._ios_picker.reset()
+        self._tree = ""
+        self._folder = self._default
+        self.persist()
 
     @Slot(bool)
     def setMp4(self, enabled):

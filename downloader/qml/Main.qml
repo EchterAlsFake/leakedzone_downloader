@@ -58,6 +58,10 @@ ApplicationWindow {
             }
         }
     }
+    function chooseFolder() {
+        if (backend.ios) backend.chooseIOSFolder()
+        else folderPicker.open()
+    }
     function submit() {
         backend.submit(input.text)
     }
@@ -223,11 +227,12 @@ ApplicationWindow {
                                     }
                                     ActionButton {
                                         visible: win.history
-                                        text: win.tiny ? "" : backend.android ? "Export" : "Open"
-                                        hint: backend.android ? "Export file" : "Open file"
-                                        glyph: backend.android ? "save" : "open"
+                                        readonly property bool needsExport: backend.android && !modelData.path?.startsWith("content://")
+                                        text: win.tiny ? "" : needsExport ? "Export" : "Open"
+                                        hint: needsExport ? "Export file" : "Open file"
+                                        glyph: needsExport ? "save" : "open"
                                         onClicked: {
-                                            if(backend.android) {
+                                            if(needsExport) {
                                                 exportFile.localPath=modelData.path
                                                 exportFile.selectedFile="file:///"+modelData.path.split("/").pop()
                                                 exportFile.open()
@@ -254,10 +259,10 @@ ApplicationWindow {
                         Layout.leftMargin: 12; Layout.rightMargin: 14; spacing: 6
                         ActionButton {
                             quiet: true; glyph: "folder"; hint: "Download folder"
-                            onClicked: backend.mobile ? settings.open() : backend.openFile("")
+                            onClicked: win.chooseFolder()
                         }
                         Txt {
-                            Layout.fillWidth: true; text: backend.mobile ? (backend.android ? "App storage" : "Files  /  LeakedZone") : backend.folder
+                            Layout.fillWidth: true; text: backend.folder
                             elide: Text.ElideMiddle; color: win.dim; font.pixelSize: 13
                         }
                         ActionButton {
@@ -295,10 +300,14 @@ ApplicationWindow {
             RowLayout {
                 Txt {
                     Layout.fillWidth: true; color: win.dim; wrapMode: Text.WrapAnywhere
-                    text: backend.android ? "App storage. Use Export in History to keep a copy outside the app." :
-                          backend.mobile ? "On My iPhone / LeakedZone Downloader / LeakedZone" : backend.folder
+                    text: backend.folder; maximumLineCount: 3
                 }
-                ActionButton { visible: !backend.mobile; text: "Change"; onClicked: folderPicker.open() }
+                ActionButton { objectName: "changeFolder"; text: "Change"; onClicked: win.chooseFolder() }
+            }
+            RowLayout {
+                visible: backend.customFolder || !backend.mobile
+                ActionButton { visible: !backend.mobile; text: "Open folder"; quiet: true; onClicked: backend.openFile("") }
+                ActionButton { visible: backend.customFolder; text: "Use default"; quiet: true; onClicked: backend.resetFolder() }
             }
             Line {}
             Txt { text: "Videos and shorts"; font.bold:true }
