@@ -66,3 +66,30 @@ jobs:
         with:
           path: build/reference/ios-lab/device/native/packages
           key: ${{ steps.native.outputs.cache-primary-key }}
+      - name: Stage QML and generate the Xcode project
+        run: |
+          python build/ios/PySide6-to-iOS/scripts/patch-ios-deploy.py --python "$(command -v python)"
+          python "$PORN_FETCH_SOURCE/scripts/patch_ios_deploy.py"
+          python build/ios/PySide6-to-iOS/scripts/check-ios-wheels.py build/ios --target ios_arm64 --max-ios 15.0
+          python tools/icons.py
+          python tools/ios-project.py
+      - name: Build and verify a re-signable IPA
+        run: |
+          set -o pipefail
+          xcodebuild -project build/ios/app/deployment/ios_arm64/LeakedZone.xcodeproj \
+            -scheme LeakedZone -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/derived" -jobs 4 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            EXPANDED_CODE_SIGN_IDENTITY=- EXPANDED_CODE_SIGN_IDENTITY_NAME=ad-hoc \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon build | tail -100
+          python build/ios/PySide6-to-iOS/scripts/package-ipa.py \
+            --app "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/LeakedZone.app" \
+            --output build/LeakedZone.ipa --display-name 'LeakedZone Downloader' --share-documents
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LeakedZone-iOS-15-arm64
+          path: |
+            build/LeakedZone.ipa
+            build/LeakedZone.ipa.sha256
+            build/LeakedZone.json
+          if-no-files-found: error
