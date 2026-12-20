@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="46" viewBox="0 0 150 46">
+  <title>GitHub Releases</title>
+  <desc>Browse published versions and release notes on GitHub.</desc>
+  <rect x=".5" y=".5" width="149" height="45" rx="13" fill="#1d1e27" stroke="#535463"/>
+  <g transform="translate(-7 0)" fill="none" stroke="#ff917f" stroke-width="2" stroke-linejoin="round">
+    <path d="M17 15h9l9 9-9 9-9-9z"/>
+    <circle cx="22" cy="20" r="1"/>
+  </g>
+  <text x="88" y="28" text-anchor="middle" fill="#f7f7fb" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">GitHub Releases</text>
+</svg>

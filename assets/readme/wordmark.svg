@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="510" height="86" viewBox="0 0 510 86">
+  <title>LeakedZone Downloader</title>
+  <desc>The app’s coral download icon and title on its dark toolbar.</desc>
+  <defs>
+    <linearGradient id="coral" x2="1" y2="1">
+      <stop stop-color="#ff9880"/>
+      <stop offset="1" stop-color="#ff5c6e"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="509" height="85" rx="22" fill="#191a21" stroke="#363744"/>
+  <g transform="translate(24 17) scale(.8125)">
+    <rect width="64" height="64" rx="18" fill="url(#coral)"/>
+    <path d="M29 12h6a2 2 0 0 1 2 2v17l7-7 6 6-18 17-18-17 6-6 7 7V14a2 2 0 0 1 2-2" fill="#281624"/>
+    <path d="M16 50h32" stroke="#281624" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <text x="284" y="55" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="34" letter-spacing="-.7"><tspan fill="#f7f7fb" font-weight="700">LeakedZone</tspan><tspan fill="#c6c6d5"> Downloader</tspan></text>
+</svg>
