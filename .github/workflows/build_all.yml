@@ -91,7 +91,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y 7zip libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3
+          sudo apt-get install -y 7zip libegl1 libgl1 libgles2 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-util1 libxcb-xfixes0 \
+            libxcb-xinerama0 libxcb-xkb1
       - if: runner.os == 'macOS'
         run: command -v 7z || command -v 7zz || brew install sevenzip
       - name: Build and smoke-test the application
@@ -104,6 +107,9 @@ jobs:
         shell: bash
         run: |
           uv run --no-sync python tools/qt_ifw.py ${{ matrix.platform }} | tail -n 1 >> "$GITHUB_PATH"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            QT_QPA_PLATFORM=offscreen build/ifw/bin/binarycreator --help > /dev/null
+          fi
       - if: runner.os == 'Windows'
         uses: ./build/reference/.github/actions/setup-windows-signing
       - if: runner.os == 'Windows'
@@ -142,6 +148,19 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: uv run --no-sync python -m tools.installer ${{ matrix.platform }}-${{ matrix.arch }}
+      - if: runner.os == 'Linux' && matrix.arch == 'x64'
+        name: Smoke-test the installed Linux application and update repository
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          export HOME="$(mktemp -d "$RUNNER_TEMP/leakedzone.XXXXXXXX")"
+          target="$HOME/LeakedZone"
+          build/release/files/LeakedZone-linux-x64-Setup.run --root "$target" \
+            --accept-licenses --default-answer --confirm-command install
+          "$target/LeakedZone" --smoke-test
+          "$target/maintenancetool" --set-temp-repository "file://$PWD/build/release/repo/linux-x64" \
+            --no-proxy check-updates
       - if: runner.os == 'Windows' && matrix.arch == 'x64'
         name: Certum sign and verify the installer
         shell: pwsh

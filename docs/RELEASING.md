@@ -34,7 +34,7 @@ The [Linux helper](../tools/apple-signing.sh) uses Bash, OpenSSL and an authenti
 3. At [account.apple.com](https://account.apple.com/), open **Sign-In and Security → App-Specific Passwords** and generate a password for LeakedZone notarization. [Apple requires two-factor authentication](https://support.apple.com/en-us/102654). Keep your normal Apple password out of CI.
 4. If the certificate is named `developerID_application.cer` and sits beside `developer-id.key`, run `bash tools/apple-signing.sh configure /path/to/new-directory`. For another name or location, append the full path to the downloaded `.cer` file. Enter the private key passphrase, Apple Account email and app-specific password at the prompts. Check the displayed repository and [Team ID](https://developer.apple.com/help/glossary/team-id/) before confirming.
 
-The helper creates a password-protected PKCS#12 bundle in memory and fills all five Apple secrets. The export password is random and separate from the key passphrase. To repeat setup, use the same encrypted key directory and issued certificate. Run **Build Stable → desktop** with publication disabled to verify Apple's acceptance.
+The helper creates a password-protected PKCS#12 bundle in memory and fills all five Apple secrets. The export password is random and separate from the key passphrase. To repeat setup, use the same encrypted key directory and issued certificate. Run **Build Stable → macos** with publication disabled to verify Apple's acceptance.
 
 ## Update verification
 
