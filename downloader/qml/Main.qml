@@ -143,7 +143,7 @@ ApplicationWindow {
                     anchors.fill: parent; anchors.margins: 1; spacing: 0
                     RowLayout {
                         Layout.fillWidth: true; Layout.leftMargin: win.compact ? 8 : 18; Layout.rightMargin: 12
-                        Layout.preferredHeight: win.compact ? 54 : 62; spacing: win.compact ? 2 : 16
+                        Layout.preferredHeight: win.compact ? 54 : 62; Layout.fillHeight: false; spacing: win.compact ? 2 : 16
                         Nav {
                             objectName: "queueTab"
                             Layout.fillHeight: true; glyph: "queue"; text: "Queue  " + backend.queue.length
@@ -158,9 +158,9 @@ ApplicationWindow {
                         ActionButton {
                             visible: !win.history && backend.queue.length>0
                             primary: !backend.running
-                            text: win.tiny ? "" : backend.running ? "Pause queue" : "Start queue"
+                            text: win.compact ? (backend.running ? "Pause" : "Start") : backend.running ? "Pause queue" : "Start queue"
                             hint: backend.running ? "Pause after current download" : "Start queue"
-                            glyph: backend.running ? "pause" : "start"
+                            glyph: win.tiny ? "" : backend.running ? "pause" : "start"
                             objectName: "run"
                             Layout.preferredHeight: 38
                             onClicked: backend.toggle()

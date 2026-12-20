@@ -26,6 +26,7 @@ subprocess.run(
         "-m",
         "pip",
         "install",
+        "--python-version", "3.13",
         "--only-binary=:all:",
         "--no-deps",
         "--no-compile",

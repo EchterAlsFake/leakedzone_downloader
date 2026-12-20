@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from leakedzone_api import Client
-from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QFile, QIODevice, QObject, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from . import media
@@ -261,6 +261,11 @@ class Controller(QObject):
 
     @Slot(str, object, str)
     def finish(self, key, result, error):
+        if key == "export":
+            self.message.emit(
+                "Export failed. Choose another location." if error else "File exported."
+            )
+            return
         if key.startswith("browse"):
             if key != f"browse{self.request}":
                 return
@@ -331,6 +336,33 @@ class Controller(QObject):
                 return
         if not target.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
             self.message.emit("Cannot open this file or folder.")
+
+    @Slot(str, QUrl)
+    def exportFile(self, path, url):
+        if (
+            not media.ANDROID
+            or url.scheme() != "content"
+            or not any(x["path"] == path for x in self.completed)
+        ):
+            self.message.emit("Choose an Android document destination.")
+            return
+
+        async def export(client):
+            target = QFile(url.toString())
+            with Path(path).open("rb") as source:
+                if not target.open(QIODevice.WriteOnly):
+                    raise OSError()
+                try:
+                    while chunk := source.read(1024 * 1024):
+                        if target.write(chunk) != len(chunk):
+                            raise OSError()
+                        await asyncio.sleep(0)
+                    if not target.flush():
+                        raise OSError()
+                finally:
+                    target.close()
+
+        self.worker.start("export", export)
 
     @Slot(QUrl)
     def setFolder(self, url):
