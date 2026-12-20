@@ -2,7 +2,7 @@
 
 A small Qt app for saving photos, videos and shorts from a link you already have. Paste a post to queue it, or open a creator’s profile and pick the posts you want. There’s no search, feed or automatic clipboard monitoring.
 
-![The desktop queue with a video, a photo and a short waiting to download](docs/queue.png)
+![The desktop queue showing a video at 29% with a photo and a short waiting](docs/queue.png)
 
 ## Using the app
 
@@ -10,6 +10,8 @@ A small Qt app for saving photos, videos and shorts from a link you already have
 2. Tap the **folder icon** at the bottom left or go to **Settings → Change** to choose an output folder. The app remembers your choice. **Use default** resets it.
 3. Pick **MP4** for a tagged video or **MPEG-TS** for the original stream. Photos keep their original format.
 4. Press **Start queue**. **Pause** lets the current file finish. The × on an active row cancels that transfer. You can retry failed or cancelled items.
+
+For videos and shorts, the bar shows how many playlist segments have finished downloading. Each segment counts equally, even when the file sizes differ. The app shows a separate status while it writes the MP4 or saves to an Android folder. Photos show the amount downloaded without a percentage.
 
 These are example URL formats. Replace the handle and ID with your own.
 

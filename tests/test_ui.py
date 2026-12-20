@@ -62,16 +62,23 @@ def test_queue(controller, tmp_path):
     assert len(c.jobs) == 2 and not c.worker.calls
     c.toggle()
     assert c.active == POST
+    report = c.worker.calls[-1][-1]
+    report("Downloading", 188, 1, 3)
+    assert (c.segmentsDone, c.segmentsTotal) == (1, 3)
     c.toggle()
     assert not c.running and c.active
     c.finish(POST, {}, "failure")
     assert c.queue[0]["error"] == "failure"
+    assert c.segmentsTotal == 0
     c.retry(POST)
+    assert (c.segmentsDone, c.segmentsTotal) == (0, 0)
     assert c.active == POST
     target = tmp_path / "test.mp4"
     target.write_bytes(b"test")
     c.finish(POST, {"path": str(target), "size": 4, "title": "Test"}, "")
     assert len(c.history) == 1 and c.active.endswith("/short/4")
+    report("Downloading", 1024, 3, 3)
+    assert c.segmentsTotal == 0 and c.progress == "Preparing"
     c.remove(c.active)
     assert c.worker.cancelled == [c.active]
     c.finish(c.active, None, "Cancelled")
@@ -144,8 +151,32 @@ def test_clicks(controller, size):
     assert not field.property("text") and len(controller.jobs) == 1
     click("run")
     assert controller.active == POST
+
+    def visible_item(parent, name):
+        if parent.objectName() == name and parent.isVisible():
+            return parent
+        for child in parent.childItems():
+            if match := visible_item(child, name):
+                return match
+        return None
+
+    bar = visible_item(window.contentItem(), "downloadProgress")
+    assert bar and bar.width() > 0 and bar.height() > 0 and bar.property("indeterminate")
+    report = controller.worker.calls[-1][-1]
+    report("Downloading", 0, 0, 100)
+    assert not bar.property("indeterminate") and bar.property("position") == 0
+    report("Downloading", 1024, 29, 100)
+    assert bar.property("position") == pytest.approx(0.29)
+    percent = visible_item(window.contentItem(), "downloadPercent")
+    assert percent.property("text") == "29%"
+    assert controller.progress == "29 / 100 segments  ·  1.0 KB"
+    report("Downloading", 4096, 100, 100)
+    assert bar.property("position") == 1 and percent.property("text") == "100%"
+    report("Writing MP4", 4096)
+    assert bar.property("indeterminate") and not percent.isVisible()
     click("historyTab")
     assert window.property("history")
+    assert visible_item(window.contentItem(), "downloadProgress") is None
     click("queueTab")
     assert not window.property("history")
     click("settings")

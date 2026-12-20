@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 from base_api import BaseCore, MediaLoadError
 from base_api.modules.config import RuntimeConfig
-from leakedzone_api import Client, MediaSort, errors
+from leakedzone_api import Client, MediaKind, MediaSort, errors
+from leakedzone_api.modules import downloads, parsing
 
 ANDROID = sys.platform == "android" or "ANDROID_ARGUMENT" in os.environ
 IOS = sys.platform == "ios"
@@ -194,6 +195,52 @@ def publish(source: Path, target: Path):
         raise
 
 
+async def download_stream(client: Client, link: Link, target: Path, progress):
+    """Report only complete, validated segments from the same playlist we transfer."""
+    # The pinned 1.0.0 client exposes no progress callback. Reuse its playlist
+    # and transfer helpers here so we keep the API's URL and response checks.
+    progress("Reading playlist", 0)
+    main = parsing.content(await client._html(link.url))
+    kind = MediaKind(link.kind)
+    playlist = downloads._playlist_url(main, link.url, kind)
+    title = parsing.video(main, link.url).title if kind == MediaKind.VIDEO else link.label
+    segments = downloads._segments(await client._get_text(playlist, playlist_for=link.url))
+    total = len(segments)
+    progress("Downloading", 0, 0, total)
+
+    # Keep catalogue cookies and credentials out of the CDN session.
+    config = client.core.configuration
+    async with downloads.AsyncSession(
+        proxy=config.proxy,
+        proxy_auth=config.proxy_auth,
+        trust_env=config.trust_env,
+        verify=config.verify_ssl,
+        timeout=config.timeout,
+        discard_cookies=True,
+    ) as cdn:
+        with target.open("wb") as output:
+            for completed, url in enumerate(segments, start=1):
+                await downloads._transfer(cdn, url, "video/mp2t", output)
+                progress("Downloading", output.tell(), completed, total)
+    return title
+
+
+async def download_photo(client: Client, link: Link, stage: Path, progress):
+    async def watch():
+        while True:
+            with suppress(OSError):
+                size = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+                progress("Downloading", size)
+            await asyncio.sleep(0.5)
+
+    monitor = asyncio.create_task(watch())
+    try:
+        return await client.download(link.url, stage, overwrite=True)
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+
 async def save(client: Client, link: Link, folder: Path, mp4: bool, progress):
     if not link.kind:
         raise ValueError("Select a post first.")
@@ -205,27 +252,13 @@ async def save(client: Client, link: Link, folder: Path, mp4: bool, progress):
             raise FileExistsError()
         if mp4 and not ffmpeg():
             raise errors.DownloadError("Install FFmpeg or choose MPEG-TS in Settings.")
-        if link.kind == "video" and mp4:
-            progress("Reading title", 0)
-            title = (await client.get_video(link.url)).title
     with TemporaryDirectory(prefix=".lz-", dir=folder) as temp:
         stage = Path(temp)
-
-        async def watch():
-            while True:
-                with suppress(OSError):
-                    size = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
-                    progress("Downloading", size)
-                await asyncio.sleep(0.5)
-
-        monitor = asyncio.create_task(watch())
-        try:
-            dest = stage if link.kind == "photo" else stage / "stream.ts"
-            local = await client.download(link.url, dest, overwrite=True)
-        finally:
-            monitor.cancel()
-            with suppress(asyncio.CancelledError):
-                await monitor
+        if link.kind == "photo":
+            local = await download_photo(client, link, stage, progress)
+        else:
+            local = stage / "stream.ts"
+            title = await download_stream(client, link, local, progress)
         if link.kind != "photo" and mp4:
             progress("Writing MP4", local.stat().st_size)
             await mux(local, stage / "output.mp4", link, title)

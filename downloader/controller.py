@@ -92,7 +92,7 @@ class Controller(QObject):
     added = Signal()
     showProfile = Signal()
     _result = Signal(str, object, str)
-    _bytes = Signal(str, str)
+    _transfer_progress = Signal(str, str, int, int)
 
     def __init__(self, state_path: Path, folder: Path, worker=Worker):
         super().__init__()
@@ -105,6 +105,7 @@ class Controller(QObject):
         self._active = ""
         self._running = False
         self._progress = ""
+        self._segments_done = self._segments_total = 0
         self.profile = None
         self._posts = []
         self._busy = False
@@ -124,7 +125,7 @@ class Controller(QObject):
                 )
         self._restore()
         self._result.connect(self.finish)
-        self._bytes.connect(self.update_progress)
+        self._transfer_progress.connect(self.update_progress)
         self.worker = worker(self._result.emit)
 
     def _restore(self):
@@ -191,6 +192,8 @@ class Controller(QObject):
     active = Property(str, lambda self: self._active, notify=changed)
     running = Property(bool, lambda self: self._running, notify=changed)
     progress = Property(str, lambda self: self._progress, notify=progressChanged)
+    segmentsDone = Property(int, lambda self: self._segments_done, notify=progressChanged)
+    segmentsTotal = Property(int, lambda self: self._segments_total, notify=progressChanged)
 
     @Property(str, notify=changed)
     def folder(self):
@@ -283,8 +286,12 @@ class Controller(QObject):
                 url = self._active = row["url"]
                 self.update_progress(url, "Preparing")
 
-                def progress(phase, size):
-                    self._bytes.emit(url, phase + ("  ·  " + amount(size) if size else ""))
+                def progress(phase, size, completed=0, total=0):
+                    unit = "segment" if total == 1 else "segments"
+                    label = f"{completed} / {total} {unit}" if total else phase
+                    if size:
+                        label += "  ·  " + amount(size)
+                    self._transfer_progress.emit(url, label, completed, total)
 
                 args = (media.parse_link(url), self._folder, self._mp4, progress)
                 if self._tree:
@@ -297,10 +304,12 @@ class Controller(QObject):
                     self.message.emit("Retry or remove the remaining items.")
         self.changed.emit()
 
-    @Slot(str, str)
-    def update_progress(self, url, text):
+    @Slot(str, str, int, int)
+    def update_progress(self, url, text, completed=0, total=0):
         if url == self._active:
             self._progress = text
+            self._segments_done = completed
+            self._segments_total = total
             self.progressChanged.emit()
 
     @Slot(str, object, str)
@@ -326,6 +335,7 @@ class Controller(QObject):
             return
         row = next(x for x in self.jobs if x["url"] == key)
         self._active = ""
+        self.update_progress("", "")
         if error:
             row["error"] = error
             if error != "Cancelled":

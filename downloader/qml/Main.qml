@@ -214,15 +214,39 @@ ApplicationWindow {
                                     TypeIcon { kind: modelData.kind }
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 5
-                                        Txt {
-                                            Layout.fillWidth: true; font.weight: Font.DemiBold
-                                            text: modelData.title + "   ·   @" + modelData.handle
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Txt {
+                                                Layout.fillWidth: true; font.weight: Font.DemiBold
+                                                text: modelData.title + "   ·   @" + modelData.handle
+                                            }
+                                            Txt {
+                                                objectName: "downloadPercent"
+                                                visible: current && !bar.indeterminate
+                                                color: win.accent; font.bold: true
+                                                text: Math.floor(100 * bar.value / bar.to) + "%"
+                                            }
                                         }
                                         Txt {
                                             Layout.fillWidth: true; font.pixelSize: 12
                                             color: current ? win.accent : modelData.error ? "#ffad9d" : win.dim
                                             text: win.history ? modelData.detail : current ? backend.progress : modelData.error || "Waiting"
-                                            wrapMode: Text.WordWrap; maximumLineCount: 2
+                                            fontSizeMode: current ? Text.HorizontalFit : Text.FixedSize
+                                            minimumPixelSize: 10
+                                            wrapMode: current ? Text.NoWrap : Text.WordWrap
+                                            maximumLineCount: current ? 1 : 2
+                                        }
+                                        ProgressBar {
+                                            id: bar
+                                            objectName: "downloadProgress"
+                                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                                            visible: current
+                                            indeterminate: !current || backend.segmentsTotal === 0
+                                            to: indeterminate ? 1 : backend.segmentsTotal
+                                            value: indeterminate ? 0 : backend.segmentsDone
+                                            palette.dark: win.accent
+                                            palette.midlight: "#404150"
+                                            Accessible.name: backend.progress
                                         }
                                     }
                                     ActionButton {

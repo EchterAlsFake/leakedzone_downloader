@@ -90,15 +90,20 @@ def clip(tmp_path):
     return output.read_bytes()
 
 
-async def transfer(monkeypatch, folder, kind, payload, mp4):
+async def transfer(monkeypatch, folder, kind, payload, mp4, progress=lambda *_: None):
     # Exercise the published client, replacing just the HTTP responses.
     link = media.parse_link(f"{PROFILE}/{kind}/12")
+    parts = payload if isinstance(payload, list) else [payload]
     playlist = media.ORIGIN + "/m3u8/demo.m3u8"
     source = "x" * 16 + base64.b64encode(playlist.encode()).decode()[::-1] + "y" * 16
 
     async def html(url, **kwargs):
         if url == playlist:
-            return "#EXTM3U\n#EXTINF:1,\nhttps://stream-1-cdn.b-cdn.net/fixture.ts\n#EXT-X-ENDLIST"
+            entries = "".join(
+                f"#EXTINF:1,\nhttps://stream-1-cdn.b-cdn.net/{index}.ts\n"
+                for index in range(len(parts))
+            )
+            return "#EXTM3U\n" + entries + "#EXT-X-ENDLIST"
         assert url == link.url
         return f'''<main id="content"><h1>Synthetic</h1><div id="media-player" data-bookmark-id="12"></div>
         <a data-fancybox href="/storage/images/test.png"><img></a>
@@ -107,20 +112,22 @@ async def transfer(monkeypatch, folder, kind, payload, mp4):
 
     @asynccontextmanager
     async def stream(self, method, url, **kwargs):
+        part = parts[0] if kind == "photo" else parts[int(Path(url).stem)]
+
         async def chunks():
-            yield payload[:9]
-            yield payload[9:]
+            yield part[:9]
+            yield part[9:]
 
         headers = {
             "content-type": "image/png" if kind == "photo" else "video/mp2t",
-            "content-length": str(len(payload)),
+            "content-length": str(len(part)),
         }
         yield SimpleNamespace(headers=headers, status_code=200, aiter_content=chunks)
 
     monkeypatch.setattr(downloads.AsyncSession, "stream", stream)
     async with Client() as client:
         monkeypatch.setattr(client, "_get_text", html)
-        return await media.save(client, link, folder, mp4, lambda *_: None)
+        return await media.save(client, link, folder, mp4, progress)
 
 
 @pytest.mark.parametrize("kind", ["video", "short"])
@@ -165,21 +172,14 @@ async def test_partial_and_cancel(tmp_path, monkeypatch):
         await transfer(monkeypatch, tmp_path, "short", b"G" + bytes(186), False)
     started = asyncio.Event()
 
-    async def download(url, dest, **kwargs):
-        dest.write_bytes(b"partial")
+    async def stalled_segment(cdn, url, mime, output):
+        output.write(b"partial")
         started.set()
         await asyncio.Event().wait()
 
-    task = asyncio.create_task(
-        media.save(
-            SimpleNamespace(download=download),
-            media.Link("demo", "short", "1"),
-            tmp_path,
-            False,
-            lambda *_: None,
-        )
-    )
-    await started.wait()
+    monkeypatch.setattr(downloads, "_transfer", stalled_segment)
+    task = asyncio.create_task(transfer(monkeypatch, tmp_path, "short", b"", False))
+    await asyncio.wait_for(started.wait(), timeout=2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -193,3 +193,32 @@ async def test_document_copy(tmp_path):
     assert source.read_bytes() == dest.read_bytes()
     with pytest.raises(FileExistsError):
         await storage.copy_document(source, str(dest), exclusive=True)
+
+
+@pytest.mark.parametrize("kind", ["video", "short"])
+async def test_progress_counts_whole_segments(tmp_path, monkeypatch, kind):
+    packet = b"G" + bytes(187)
+    parts = [packet, packet * 4, packet * 2]
+    events = []
+    result = await transfer(
+        monkeypatch, tmp_path, kind, parts, False, lambda *args: events.append(args)
+    )
+    assert events == [
+        ("Reading playlist", 0),
+        ("Downloading", 0, 0, 3),
+        ("Downloading", 188, 1, 3),
+        ("Downloading", 940, 2, 3),
+        ("Downloading", 1316, 3, 3),
+    ]
+    assert Path(result["path"]).read_bytes() == b"".join(parts)
+
+
+async def test_incomplete_segment_never_counts(tmp_path, monkeypatch):
+    events = []
+    parts = [b"G" + bytes(187), b"G" + bytes(25)]
+    with pytest.raises(media.errors.DownloadError):
+        await transfer(
+            monkeypatch, tmp_path, "video", parts, False, lambda *args: events.append(args)
+        )
+    assert events[-1] == ("Downloading", 188, 1, 2)
+    assert not list(tmp_path.iterdir())
