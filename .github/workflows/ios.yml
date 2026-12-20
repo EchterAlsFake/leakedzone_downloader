@@ -1,0 +1,68 @@
+name: iOS device
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PORN_FETCH_SOURCE: ${{ github.workspace }}/build/reference
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: EchterAlsFake/Porn_Fetch
+          ref: cf1d7f113d58033962b73c541c1ff9878fa8cc70
+          path: build/reference
+          persist-credentials: false
+          sparse-checkout: |
+            ios-lab
+            packaging
+            scripts
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15.2'
+          architecture: arm64
+      - name: Verify the Qt 6.12 and Python 3.15 device toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          test "$(uname -m)" = arm64
+          mkdir -p build/ios
+          cd build/ios
+          gh release download 6.12.0-ios15-cp315 --repo EchterAlsFake/PySide6-to-iOS \
+            -p '*cp315-cp315-ios_arm64.whl' -p python-3.15.0rc2-iOS-XCframework.tar.gz \
+            -p PySide6-to-iOS-build-scripts.tar.gz -p SHA256SUMS
+          echo "6b8d8de1e6bd31b2c6e7b8d458eae9c6b4032a58a668f7d12cfb4eed64ca3c56  SHA256SUMS" | shasum -a 256 -c -
+          for file in *.whl *.tar.gz; do
+            awk -v file="$file" '$2==file {print}' SHA256SUMS
+          done > chosen
+          test "$(wc -l < chosen)" -eq 4
+          shasum -a 256 --check --strict chosen
+          tar xzf python-3.15.0rc2-iOS-XCframework.tar.gz
+          tar xzf PySide6-to-iOS-build-scripts.tar.gz
+          echo "IOS_PYTHON_XCFRAMEWORK=$PWD/Python.xcframework" >> "$GITHUB_ENV"
+          python -m venv venv
+          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
+          venv/bin/python -m pip install cffi==2.1.1 PySide6-Essentials==6.12.0
+          venv/bin/python -m pip install -r "$(venv/bin/python -c 'from pathlib import Path; import PySide6; print(Path(PySide6.__file__).parent / "scripts/requirements-ios.txt")')"
+      - uses: actions/cache/restore@v6
+        id: native
+        with:
+          path: build/reference/ios-lab/device/native/packages
+          key: ios15-native-cf1d7f1-${{ hashFiles('tools/ios-native.sh') }}
+      - name: Compile device extensions from public sources
+        if: steps.native.outputs.cache-hit != 'true'
+        run: bash tools/ios-native.sh
+      - uses: actions/cache/save@v6
+        if: steps.native.outputs.cache-hit != 'true'
+        with:
+          path: build/reference/ios-lab/device/native/packages
+          key: ${{ steps.native.outputs.cache-primary-key }}
