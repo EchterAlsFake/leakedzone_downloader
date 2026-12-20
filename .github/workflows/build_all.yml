@@ -8,7 +8,7 @@ on:
         type: string
       build_target:
         type: choice
-        options: [all, desktop, android, ios]
+        options: [all, desktop, linux, windows, macos, android, ios]
         default: all
       publish:
         description: Publish the complete build to the Stable website and updater
@@ -30,6 +30,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
+      desktop: ${{ steps.stamp.outputs.desktop }}
       version: ${{ inputs.release_version }}
       timestamp: ${{ steps.stamp.outputs.timestamp }}
     steps:
@@ -50,6 +51,10 @@ jobs:
             echo "::error::Select publication to mirror a Stable release"
             exit 1
           fi
+          desktop=$(jq -c --arg target "$TARGET" '
+            {include: map(select($target == "all" or $target == "desktop" or .platform == $target))}
+          ' tools/desktop-runners.json)
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
           test -n "$RELEASE_VERSION"
           python3 tools/stamp.py
           echo "timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -58,20 +63,13 @@ jobs:
     uses: ./.github/workflows/test.yml
   desktop:
     needs: [validate, release-metadata]
-    if: inputs.build_target == 'all' || inputs.build_target == 'desktop'
+    if: inputs.build_target != 'android' && inputs.build_target != 'ios'
     environment: signing
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, platform: linux, arch: x64}
-          - {os: ubuntu-24.04-arm, platform: linux, arch: arm64}
-          - {os: windows-latest, platform: windows, arch: x64}
-          - {os: windows-11-arm, platform: windows, arch: arm64}
-          - {os: macos-15-intel, platform: macos, arch: x64}
-          - {os: macos-15, platform: macos, arch: arm64}
+      matrix: ${{ fromJSON(needs.release-metadata.outputs.desktop) }}
     env:
       PORN_FETCH: ${{ github.workspace }}/build/reference
       RELEASE_TIMESTAMP: ${{ needs.release-metadata.outputs.timestamp }}
@@ -105,7 +103,7 @@ jobs:
         name: Install checksum-pinned Qt IFW
         shell: bash
         run: |
-          uv run --no-sync python build/reference/packaging/install_ifw.py --platform ${{ matrix.platform }} --dest build/ifw | tail -n 1 >> "$GITHUB_PATH"
+          uv run --no-sync python tools/qt_ifw.py ${{ matrix.platform }} | tail -n 1 >> "$GITHUB_PATH"
       - if: runner.os == 'Windows'
         uses: ./build/reference/.github/actions/setup-windows-signing
       - if: runner.os == 'Windows'

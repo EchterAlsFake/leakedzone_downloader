@@ -1,5 +1,9 @@
+import asyncio
 import base64
 import hashlib
+import http.client
+import shutil
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -171,11 +175,8 @@ def test_version_numbers():
             build_number(value)
 
 
-def test_complete_release_and_renewal(tmp_path, monkeypatch, signed):
-    import shutil
-    import sys
-
-    _, key, _ = signed
+@pytest.fixture
+def complete_release(tmp_path, signed):
     folder = tmp_path / "release"
     files = folder / "files"
     for tag in ("windows-x64", "macos-x64", "macos-arm64"):
@@ -202,31 +203,88 @@ def test_complete_release_and_renewal(tmp_path, monkeypatch, signed):
     for abi in ("x86", "x86_64", "armeabi-v7a"):
         (files / f"LeakedZone-android-{abi}.apk").write_bytes(abi.encode())
 
-    pointers = []
+    return folder
+
+
+@pytest.fixture
+def local_publisher(origin, monkeypatch, signed):
+    _, key, _ = signed
     uploads = []
 
-    def send(path, payload=None):
-        if path == FEED:
-            return pointers[-1] if pointers else None
-        if path == "/ci/stable":
-            assert release.info_of(release.verify(payload)) == INFO
-            pointers.append(payload)
-        else:
-            assert path == "/ci/objects/" + hashlib.sha256(payload.read()).hexdigest()
-            uploads.append(path)
+    class LocalConnection(http.client.HTTPConnection):
+        def __init__(self, host, timeout):
+            assert host == "127.0.0.1"
+            super().__init__("127.0.0.1", origin.port, timeout=timeout)
 
-    monkeypatch.setattr(publish, "request", send)
+        def request(self, method, url, *args, **kwargs):
+            if method == "PUT" and url.startswith("/ci/objects/"):
+                uploads.append(url)
+            super().request(method, url, *args, **kwargs)
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", LocalConnection)
+    monkeypatch.setattr(publish, "SITE", updates.SITE)
+    monkeypatch.setenv("WEBSITE_RELEASE_TOKEN", "testing")
     monkeypatch.setenv("CLI_UPDATE_SIGNING_KEY", key)
     for name in ("notes", "timestamp", "version"):
         monkeypatch.setenv("RELEASE_" + name.upper(), str(INFO[name]))
-    monkeypatch.setattr(sys, "argv", ["publish", "--folder", str(folder)])
-    publish.main()
-    assert len(uploads) == 23
+    return uploads
+
+
+async def test_complete_release_and_renewal(origin, complete_release, local_publisher, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["publish", "--folder", str(complete_release)])
+    await asyncio.to_thread(publish.main)
+    first = release.verify(await (await origin.get(FEED)).read())
+    assert release.info_of(first) == INFO
+    assert len(local_publisher) == len(first.signed.targets) == 23
     with pytest.raises(ValueError, match="newer release"):
-        publish.main()
+        await asyncio.to_thread(publish.main)
     monkeypatch.setattr(sys, "argv", ["publish", "--refresh"])
-    publish.main()
-    assert len(uploads) == 23
-    first, second = map(release.verify, pointers)
+    await asyncio.to_thread(publish.main)
+    assert len(local_publisher) == 23
+    second = release.verify(await (await origin.get(FEED)).read())
     assert first.signed.targets == second.signed.targets
     assert (first.signed.version, second.signed.version) == (1, 2)
+
+    catalog = await (await origin.get("/api/releases/stable")).json()
+    assert len(catalog["files"]) == 15
+    for item in catalog["files"]:
+        url = f"/downloads/{catalog['version']}/files/{item['name']}"
+        response = await origin.get(url)
+        body = await response.read()
+        assert response.status == 200 and len(body) == item["size"]
+        assert hashlib.sha256(body).hexdigest() == item["sha256"]
+        partial = await origin.get(url, headers={"Range": "bytes=1-2"})
+        assert partial.status == 206 and await partial.read() == body[1:3]
+
+
+async def test_all_update_clients(tmp_path, complete_release, local_publisher, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["publish", "--folder", str(complete_release)])
+    await asyncio.to_thread(publish.main)
+    cache = tmp_path / "cache"
+    with monkeypatch.context() as desktop:
+        for tag in (*release.DESKTOP, "windows-arm64", "linux-arm64"):
+            desktop.setattr(updates, "platform_id", lambda tag=tag: tag)
+            offer = await updates.check(None, cache)
+            assert offer["version"] == INFO["version"]
+            if tag in release.DESKTOP:
+                assert set(offer["targets"]) == {
+                    f"repo/{tag}/Updates.xml",
+                    f"repo/{tag}/{release.COMPONENT}/2.0.0data.7z",
+                }
+                staged = await updates.stage(None, cache, offer, lambda percent: None)
+                assert (staged / ".version").read_text() == INFO["version"]
+            else:
+                assert not offer["targets"]
+    with monkeypatch.context() as android:
+        android.setattr(media, "ANDROID", True)
+        android.setenv("ANDROID_PRIVATE", str(tmp_path))
+        for abi in release.ANDROID:
+            android.setenv("LZ_ABI", abi)
+            offer = await updates.check(None, cache)
+            apk = await updates.stage(None, cache, offer, lambda percent: None)
+            assert (
+                apk.read_bytes()
+                == (complete_release / f"files/LeakedZone-android-{abi}.apk").read_bytes()
+            )
+    monkeypatch.setattr(media, "IOS", True)
+    assert (await updates.check(None, cache))["version"] == INFO["version"]
